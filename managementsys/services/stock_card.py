@@ -124,15 +124,28 @@ def _wh(movement_wh, warehouse_id):
 
 
 def _claim_batch(pool, *, warehouse_id, date, quantity, value, created_at):
-    """Take the first unclaimed batch from ``pool`` that this document created."""
-    for b in pool:
-        if (b.warehouse_id == warehouse_id and b.input_date == date
-                and b.quantity_initial == quantity and b.value == value
-                and created_at is not None
-                and abs(b.created_at - created_at) <= _MATCH_WINDOW):
-            pool.remove(b)
-            return b
-    return None
+    """Take the unclaimed batch from ``pool`` that this document created.
+
+    Of the candidates, the one created *closest in time* wins, not the first:
+    a manual stock-in of the same quantity into the same warehouse a minute
+    earlier is otherwise indistinguishable (found by the simulation — a
+    zero-value pencacahan claimed the stock-in's batch and left its own to be
+    listed as a stock-in). The view creates the batch and its record
+    milliseconds apart, so nearest is right.
+    """
+    if created_at is None:
+        return None
+    candidates = [
+        b for b in pool
+        if b.warehouse_id == warehouse_id and b.input_date == date
+        and b.quantity_initial == quantity and b.value == value
+        and abs(b.created_at - created_at) <= _MATCH_WINDOW
+    ]
+    if not candidates:
+        return None
+    best = min(candidates, key=lambda b: abs(b.created_at - created_at))
+    pool.remove(best)
+    return best
 
 
 def _imported_invoices_that_drew(item, lines) -> dict:

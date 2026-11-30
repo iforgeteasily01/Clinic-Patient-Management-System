@@ -24,7 +24,7 @@ free — on hand minus sales still waiting for the journal run — so a correct
 system never hits a FIFO shortfall here. Shortfalls are tested separately at
 the bottom, because there the card is *supposed* to disagree with the batches.
 
-``STOCK_SIM_SEEDS`` / ``STOCK_SIM_STEPS`` widen a run from the command line.
+``STOCK_SIM_SEEDS`` / ``STOCK_SIM_STEPS`` / ``STOCK_SIM_SEED_START`` widen a run from the command line.
 """
 import datetime
 import os
@@ -41,7 +41,8 @@ from managementsys.models import (
 
 from .factories import ChartOfAccountsFactory, InventoryItemFactory, WarehouseFactory
 
-SEEDS = range(int(os.environ.get('STOCK_SIM_SEEDS', '6')))
+_START = int(os.environ.get('STOCK_SIM_SEED_START', '0'))
+SEEDS = range(_START, _START + int(os.environ.get('STOCK_SIM_SEEDS', '6')))
 STEPS = int(os.environ.get('STOCK_SIM_STEPS', '60'))
 REASONS = ['expired', 'damaged', 'lost', 'internal_use', 'sample', 'transfer', 'other']
 
@@ -550,3 +551,28 @@ def test_a_journal_run_commits_a_valued_stock_out(manager_api, sim_accounts, sto
                            {'date_to': datetime.date.today().isoformat()}, format='json')
     assert res.status_code == 200, res.content
     assert StockOutLog.objects.get().posting_status == 'posted'
+
+
+def test_a_pencacahan_claims_its_own_batch_not_a_twin_stock_in(manager_api, stock):
+    """Regression, found by seed 20: a zero-value pencacahan output and a manual
+    stock-in a moment earlier — same item, warehouse, day and quantity — are
+    identical on every matched field. The pencacahan must claim the batch it
+    created (the nearest in time), leaving the stock-in its own."""
+    target = InventoryItemFactory()
+    zero = InventoryItemFactory()
+    InventoryBatch.objects.create(item=zero, warehouse=stock['warehouse'], input_date=_today(),
+                                  quantity_initial=10, quantity_remaining=10, value=0)
+    res = manager_api.post('/api/inventory/stock-in/', {
+        'item_id': target.id, 'warehouse_id': stock['warehouse'].id, 'quantity': 26,
+        'input_date': _today().isoformat()}, format='json')
+    manual_batch = res.json()['id']
+    res = manager_api.post('/api/inventory/pencacahan/', {
+        'source_item_id': zero.id, 'source_warehouse_id': stock['warehouse'].id, 'source_quantity': 2,
+        'target_item_id': target.id, 'target_warehouse_id': stock['warehouse'].id,
+        'target_quantity': 26, 'date': _today().isoformat()}, format='json')
+    assert res.status_code in (200, 201), res.content
+
+    rows = manager_api.get(reverse('inventory-item-movements', args=[target.pk])).json()['results']
+    stock_in = [r for r in rows if r['kind'] == 'stock_in']
+    assert [r['document']['id'] for r in stock_in] == [manual_batch]
+    assert sorted(r['kind'] for r in rows) == ['pencacahan_in', 'stock_in']
