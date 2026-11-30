@@ -265,6 +265,8 @@ All models are in a single file. Search carefully.
 | GET/POST | `/api/inventory/snapshots/` | Stock snapshots: list (`date_from`/`date_to`) / take one now (`{notes}`). superuser/manager. See "Stock snapshots" below |
 | GET/DELETE | `/api/inventory/snapshots/<pk>/` | Item rows (`warehouse_id`, `q`, `compare_to`, `in_stock=true`). Delete is superuser only |
 | GET | `/api/inventory/snapshots/<pk>/export/` | `.xlsx` (Ringkasan / Per Item / Per Gudang), same params as detail |
+| GET | `/api/inventory/stock-as-of/` | **Backdated** stock at 00:00 WIB of `date` (`warehouse_id`), reconstructed, rows flagged. superuser/manager |
+| GET | `/api/inventory/stock-as-of/export/` | `.xlsx` of the same, with a *Catatan* column |
 | POST | `/api/inventory/stock-in/` | Receive stock — **always zero-value**, ignores any `value` sent |
 | POST | `/api/inventory/stock-out/` | Issue stock (FIFO); `reason` picks the GL account |
 | GET | `/api/inventory/stock-out/reasons/` | Reason → account catalog, with live COA names |
@@ -531,12 +533,10 @@ and value per warehouse — plus a copy of its master fields (code, name, catego
 price, min stock) — and the ledger balance of the inventory account 1300000, in
 one transaction (REPEATABLE READ when it owns the transaction).
 
-- **Stored, never reconstructed.** Batches hold only the present, and replaying
-  history through FIFO cannot be exact: the kartu stok does not see treatment
-  material draws, restock refills newest-first, and nothing records which batch
-  a past sale hit. So only dates on which a snapshot was taken can be viewed.
-  Unattended daily capture is `manage.py take_stock_snapshot --once-per-day`
-  from a scheduled task (no background worker exists).
+- **A snapshot is stored, never reconstructed** — it is the exact batch state at
+  one instant. Unattended daily capture is `manage.py take_stock_snapshot
+  --once-per-day` from a scheduled task (no background worker exists). For a day
+  nobody snapshotted, use the backdated view below.
 - **The GL comparison explains two timing gaps and nothing else.** Purchases put
   valued batches on the shelf before the run debits 1300000
   (`unposted_purchase_value`); stock-outs reduce batches before the run credits
@@ -546,8 +546,34 @@ one transaction (REPEATABLE READ when it owns the transaction).
 - Value uses `inventory_page._batch_value_expr` — the same rule as
   `StockLevelView` — and the GL figure is summed from `LedgerEntry`, not
   `ChartOfAccounts.balance`.
+- **An item flagged `is_service` is included whenever it holds a batch**
+  (`stocked_items_q`). One did on 2026-11-30 — Rp 3.15M that both views had
+  silently dropped.
 
-Covered by `tests/test_stock_snapshot.py`.
+**Backdated view** — `services/stock_as_of.py`, `GET /api/inventory/stock-as-of/`.
+Stock at 00:00 WIB of any day, *reconstructed* rather than read back:
+
+- **Quantity is anchored on today:** batches on hand now minus every `applied`
+  kartu-stok movement dated that day or later. Not summed forward from the first
+  record — on real data ~1 item in 6 has a kartu stok that does not add up to its
+  batches, and a forward sum would carry that error onto every date. Anchored,
+  the error sits before the item's oldest movement; the item is flagged with
+  `history_gap`. As of tomorrow the result equals the batches exactly.
+- **Value is the newest units** of the batches dated before the day, each at its
+  own unit cost. FIFO issues oldest-first and restock refills newest-first, so
+  what remains is always the newest units — no per-movement cost is needed. On
+  2026-11-30 this reproduced the actual value of all 336 item×warehouse groups to
+  the rupiah. `uncovered_quantity` (more units than those batches could hold)
+  and negative quantities only occur on `history_gap` items.
+- **Dates are document dates**, as on the kartu stok and the ledger. A sale still
+  waiting for the journal run has not moved the batches, so it is reported as
+  `pending_quantity`, not deducted. A production ingredient drawn "from any
+  warehouse" is attributed to the item's oldest batch's warehouse.
+- Before the first batch (`first_batch_date`) CPMS held no stock and the figures
+  are only the gaps; the response says so (`before_first_batch`).
+- It rebuilds every stocked item's kartu stok: ~8 s for 612 items.
+
+Covered by `tests/test_stock_snapshot.py` and `tests/test_stock_as_of.py`.
 
 ### FIFO Inventory
 `InventoryBatch` tracks stock by batch. Stock-out deducts from oldest batch first (ordered by `input_date`).

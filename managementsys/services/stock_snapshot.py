@@ -95,6 +95,16 @@ def unposted_stock_out_value():
             .aggregate(t=Sum('value'))['t'] or ZERO)
 
 
+def stocked_items_q(item_ids):
+    """Every physical item, plus any item flagged as a service that holds batches.
+
+    A service is not meant to hold stock, but one can (on 2026-11-30 a service
+    item carried a single batch worth Rp 3.15M). Leaving it out would make the
+    snapshot total silently disagree with the batches, and with the GL.
+    """
+    return Q(is_service=False) | Q(id__in=item_ids)
+
+
 def _batch_totals():
     """{(item_id, warehouse_id): (qty, value, batch_count)} over batches with stock."""
     # The one valuation rule, shared with StockLevelView. Lazy because the views
@@ -115,11 +125,11 @@ def capture():
     dry run (``take_stock_snapshot --dry-run``) shows exactly what would be kept.
     """
     now = timezone.now()
+    totals = _batch_totals()
     items = list(InventoryItem.objects
-                 .filter(is_service=False)
+                 .filter(stocked_items_q(item_ids={k[0] for k in totals}))
                  .select_related('item_category')
                  .order_by('code'))
-    totals = _batch_totals()
     by_item = defaultdict(list)
     for (item_id, _wh), r in totals.items():
         by_item[item_id].append(r)

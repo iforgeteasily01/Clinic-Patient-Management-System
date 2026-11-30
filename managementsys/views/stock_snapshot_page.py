@@ -10,6 +10,8 @@ file parses parameters, shapes JSON and builds the workbook.
 | GET  | /api/inventory/snapshots/<pk>/         | Header + item rows (``warehouse_id``, ``q``, ``compare_to``) |
 | DELETE | /api/inventory/snapshots/<pk>/       | Superuser only |
 | GET  | /api/inventory/snapshots/<pk>/export/  | ``.xlsx``, same parameters as detail |
+| GET  | /api/inventory/stock-as-of/            | **Backdated**: stock at 00:00 WIB on ``date`` (``warehouse_id``) |
+| GET  | /api/inventory/stock-as-of/export/     | ``.xlsx`` of the same |
 """
 import datetime
 import io
@@ -18,10 +20,12 @@ from decimal import Decimal
 import openpyxl
 from openpyxl.styles import Font
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..models import JAKARTA_TZ, AuditLog, StockSnapshot
+from ..models import JAKARTA_TZ, AuditLog, StockSnapshot, Warehouse
+from ..services.stock_as_of import stock_as_of
 from ..services.stock_snapshot import compare, item_rows, reconciliation, take_snapshot
 from .reports_page import _autosize, _write_banner, _write_data_row, _write_table_header
 
@@ -218,18 +222,23 @@ def _fmt_cols(ws, first_row, last_row, cols, fmt):
             ws.cell(r, c).number_format = fmt
 
 
-def _build_workbook(snap, rows, base, warehouse_name):
-    wb = openpyxl.Workbook()
-    scope = f' · Gudang {warehouse_name}' if warehouse_name else ''
-    label = f'per {_stamp(snap)}{scope}'
+def _flag_text(it):
+    """Why a backdated row may be off. Empty for a stored snapshot's rows."""
+    notes = []
+    if it.get('history_gap'):
+        notes.append(f'Riwayat tidak lengkap (selisih {it["history_gap"].normalize():f})')
+    if it.get('negative'):
+        notes.append('Qty negatif')
+    if it.get('uncovered_quantity'):
+        notes.append(f'{it["uncovered_quantity"].normalize():f} unit tanpa batch')
+    if it.get('pending_quantity'):
+        notes.append(f'{(-it["pending_quantity"]).normalize():f} belum dijurnal')
+    if it.get('is_service'):
+        notes.append('Item layanan memegang stok')
+    return '; '.join(notes)
 
-    # Ringkasan
-    ws = wb.active
-    ws.title = 'Ringkasan'
-    ws.sheet_view.showGridLines = False
-    cols = ['Keterangan', 'Nilai']
-    r, _ = _write_banner(ws, 'Snapshot Stok', label, len(cols))
-    r = _write_table_header(ws, r, cols)
+
+def _snapshot_summary(snap, base):
     rec = reconciliation(snap)
     summary = [
         ['Diambil oleh', snap.taken_by.display_name if snap.taken_by_id else 'Otomatis'],
@@ -252,6 +261,19 @@ def _build_workbook(snap, rows, base, warehouse_name):
             ['Nilai stok pembanding', float(base.total_value)],
             ['Perubahan nilai', float(snap.total_value - base.total_value)],
         ]
+    return summary
+
+
+def _build_workbook(title, label, summary, rows, *, compare=False, flags=False):
+    """Ringkasan / Per Item / Per Gudang — shared by stored and backdated views."""
+    wb = openpyxl.Workbook()
+
+    ws = wb.active
+    ws.title = 'Ringkasan'
+    ws.sheet_view.showGridLines = False
+    cols = ['Keterangan', 'Nilai']
+    r, _ = _write_banner(ws, title, label, len(cols))
+    r = _write_table_header(ws, r, cols)
     start = r
     for row in summary:
         r = _write_data_row(ws, r, row)
@@ -263,9 +285,11 @@ def _build_workbook(snap, rows, base, warehouse_name):
     ws.sheet_view.showGridLines = False
     cols = ['Kode', 'Nama', 'Kategori', 'Satuan', 'Harga Jual', 'Min Stok', 'Aktif',
             'Qty', 'Nilai', 'HPP Rata-rata']
-    if base:
+    if compare:
         cols += ['Qty Pembanding', 'Nilai Pembanding', 'Δ Qty', 'Δ Nilai']
-    r, _ = _write_banner(ws, 'Snapshot Stok – Master Item', label, len(cols))
+    if flags:
+        cols += ['Catatan']
+    r, _ = _write_banner(ws, f'{title} – Master Item', label, len(cols))
     r = _write_table_header(ws, r, cols)
     start = r
     data = []
@@ -274,15 +298,17 @@ def _build_workbook(snap, rows, base, warehouse_name):
                float(it['selling_price']), it['min_stock'], 'Ya' if it['is_active'] else 'Tidak',
                float(it['quantity']), float(it['value']),
                float(it['unit_cost']) if it['unit_cost'] is not None else '']
-        if base:
+        if compare:
             row += [float(it['base_quantity']), float(it['base_value']),
                     float(it['delta_quantity']), float(it['delta_value'])]
+        if flags:
+            row.append(_flag_text(it))
         data.append(row)
         r = _write_data_row(ws, r, row)
     total = ['TOTAL', '', '', '', '', '', '',
              float(sum((it['quantity'] for it in rows), Decimal('0'))),
              float(sum((it['value'] for it in rows), Decimal('0'))), '']
-    if base:
+    if compare:
         total += [float(sum((it['base_quantity'] for it in rows), Decimal('0'))),
                   float(sum((it['base_value'] for it in rows), Decimal('0'))),
                   float(sum((it['delta_quantity'] for it in rows), Decimal('0'))),
@@ -290,8 +316,8 @@ def _build_workbook(snap, rows, base, warehouse_name):
     r = _write_data_row(ws, r, total)
     for c in range(1, len(cols) + 1):
         ws.cell(r - 1, c).font = Font(bold=True)
-    _fmt_cols(ws, start, r, [5, 9, 10] + ([12, 14] if base else []), MONEY_FMT)
-    _fmt_cols(ws, start, r, [8] + ([11, 13] if base else []), QTY_FMT)
+    _fmt_cols(ws, start, r, [5, 9, 10] + ([12, 14] if compare else []), MONEY_FMT)
+    _fmt_cols(ws, start, r, [8] + ([11, 13] if compare else []), QTY_FMT)
     ws.freeze_panes = ws.cell(start, 3)
     _autosize(ws, cols, data)
 
@@ -299,11 +325,11 @@ def _build_workbook(snap, rows, base, warehouse_name):
     ws = wb.create_sheet('Per Gudang')
     ws.sheet_view.showGridLines = False
     cols = ['Gudang', 'Kode', 'Nama', 'Satuan', 'Qty', 'Nilai']
-    r, _ = _write_banner(ws, 'Snapshot Stok – Per Gudang', label, len(cols))
+    r, _ = _write_banner(ws, f'{title} – Per Gudang', label, len(cols))
     r = _write_table_header(ws, r, cols)
     start = r
     data = []
-    for it in sorted(rows, key=lambda x: x['code']):
+    for it in rows:
         for w in it['warehouses']:
             data.append([w['name'], it['code'], it['name'], it['unit'],
                          float(w['quantity']), float(w['value'])])
@@ -328,13 +354,130 @@ class StockSnapshotExportView(APIView):
         if err:
             return err
         wh_name = next((w['name'] for w in _warehouses(snap) if w['id'] == warehouse_id), None)
-        wb = _build_workbook(snap, rows, base, wh_name)
-        buf = io.BytesIO()
-        wb.save(buf)
+        scope = f' · Gudang {wh_name}' if wh_name else ''
+        wb = _build_workbook('Snapshot Stok', f'per {_stamp(snap)}{scope}',
+                             _snapshot_summary(snap, base), rows, compare=base is not None)
         stamp = snap.taken_at.astimezone(JAKARTA_TZ).strftime('%Y%m%d_%H%M')
-        response = HttpResponse(
-            buf.getvalue(),
-            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        )
-        response['Content-Disposition'] = f'attachment; filename="snapshot_stok_{stamp}.xlsx"'
-        return response
+        return _xlsx_response(wb, f'snapshot_stok_{stamp}.xlsx')
+
+
+def _xlsx_response(wb, filename):
+    buf = io.BytesIO()
+    wb.save(buf)
+    response = HttpResponse(
+        buf.getvalue(),
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    return response
+
+
+# ── Backdated: stock at the start of a past day ───────────────────────────
+# A reconstruction, not a stored snapshot — see services/stock_as_of.py for how
+# it is built and where it can be wrong. Every row carries its own flags.
+
+def _batch_warehouses() -> dict:
+    """{id: name} of every warehouse that has ever held a batch."""
+    return dict(Warehouse.objects.filter(batches__isnull=False).distinct()
+                .values_list('id', 'name'))
+
+
+def _as_of_params(request):
+    """(day, warehouse_id, error_response)."""
+    q = request.query_params
+    day = _parse_date(q.get('date'))
+    if not day:
+        return None, None, Response({'error': 'Parameter date wajib, format YYYY-MM-DD.'}, status=400)
+    # The start of tomorrow is "now"; anything later has not happened yet.
+    tomorrow = timezone.now().astimezone(JAKARTA_TZ).date() + datetime.timedelta(days=1)
+    if day > tomorrow:
+        return None, None, Response({'error': 'Tanggal tidak boleh di masa depan.'}, status=400)
+    warehouse_id = None
+    if q.get('warehouse_id'):
+        try:
+            warehouse_id = int(q['warehouse_id'])
+        except ValueError:
+            return None, None, Response({'error': 'warehouse_id tidak valid.'}, status=400)
+    return day, warehouse_id, None
+
+
+def _as_of_row_json(r):
+    out = _row_json(r)
+    out.update({
+        'is_service': r['is_service'],
+        'history_gap': str(r['history_gap']),
+        'uncovered_quantity': str(r['uncovered_quantity']),
+        'negative': r['negative'],
+        'pending_quantity': str(-r['pending_quantity']),
+    })
+    return out
+
+
+def _before_first_batch(res):
+    return bool(res['first_batch_date'] and res['date'] <= res['first_batch_date'])
+
+
+class StockAsOfView(APIView):
+    """GET /api/inventory/stock-as-of/?date=YYYY-MM-DD — stock at 00:00 WIB that day."""
+
+    def get(self, request):
+        if _role(request) not in READER_ROLES:
+            return _forbidden()
+        day, warehouse_id, err = _as_of_params(request)
+        if err:
+            return err
+        res = stock_as_of(day, warehouse_id=warehouse_id)
+        # Offered whatever the filter, so the dropdown does not shrink to the
+        # one warehouse already chosen.
+        warehouses = _batch_warehouses()
+        return Response({
+            'date': day.isoformat(),
+            'first_batch_date': res['first_batch_date'].isoformat() if res['first_batch_date'] else None,
+            'before_first_batch': _before_first_batch(res),
+            'item_count': len(res['rows']),
+            'items_in_stock': res['items_in_stock'],
+            'items_with_gap': res['items_with_gap'],
+            'items_flagged': res['items_flagged'],
+            'total_quantity': str(res['total_quantity']),
+            'total_value': str(res['total_value']),
+            'pending_quantity': str(-res['pending_movements_qty']),
+            'gl_balance': _s(res['gl_balance']),
+            'difference': _s(res['difference']),
+            'warehouse_id': warehouse_id,
+            'warehouses': [{'id': k, 'name': v} for k, v in sorted(warehouses.items(), key=lambda kv: kv[1])],
+            'results': [_as_of_row_json(r) for r in res['rows']],
+        })
+
+
+class StockAsOfExportView(APIView):
+    def get(self, request):
+        if _role(request) not in READER_ROLES:
+            return _forbidden()
+        day, warehouse_id, err = _as_of_params(request)
+        if err:
+            return err
+        res = stock_as_of(day, warehouse_id=warehouse_id)
+        wh_name = _batch_warehouses().get(warehouse_id) if warehouse_id else None
+        scope = f' · Gudang {wh_name}' if wh_name else ''
+        gl = res['gl_balance']
+        summary = [
+            ['Jenis', 'Rekonstruksi dari batch hari ini dan kartu stok, bukan snapshot tersimpan'],
+            ['Per', f'Awal hari {day:%d-%m-%Y} (00:00 WIB)'],
+            ['Item dengan stok', res['items_in_stock']],
+            ['Nilai stok', float(res['total_value'])],
+            [f'Saldo GL Persediaan (1300000) s.d. {day - datetime.timedelta(days=1):%d-%m-%Y}',
+             float(gl) if gl is not None else 'Tidak ada'],
+            ['Selisih stok − GL', float(res['difference']) if res['difference'] is not None else ''],
+            ['Item dengan riwayat tidak lengkap', res['items_with_gap']],
+            ['Item dengan qty negatif / tanpa batch', res['items_flagged']],
+            ['Qty penjualan belum dijurnal (belum dipotong)', float(-res['pending_movements_qty'])],
+        ]
+        if warehouse_id:
+            summary.append(['Catatan', 'Saldo GL berlaku untuk semua gudang'])
+        if _before_first_batch(res):
+            summary.append(['Peringatan', f'Sebelum batch pertama ({res["first_batch_date"]:%d-%m-%Y}): '
+                                          'CPMS belum mencatat stok, angka hanya berisi selisih riwayat'])
+        wb = _build_workbook('Stok per Tanggal', f'awal hari {day:%d-%m-%Y}{scope}', summary,
+                             res['rows'], flags=True)
+        return _xlsx_response(wb, f'stok_per_{day:%Y%m%d}.xlsx')
+
