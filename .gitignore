@@ -12,6 +12,7 @@ media/
 # Environment / secrets
 .env
 .env.*
+!.env.example
 local_settings.py
 
 # Virtual environment
