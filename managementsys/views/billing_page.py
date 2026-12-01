@@ -142,6 +142,20 @@ def _create_visit_invoice(request, active_patient, lines, *, payment_method=None
     carry no cost on either path — see build_invoice_legs. An 'excluded'
     invoice is never picked up at all — see models.EXCLUDED.
     """
+    # Atomic so the invoice and its lines commit together — the dashboard push
+    # (vercel_push.schedule_invoice_push) runs on commit and reads the lines.
+    with transaction.atomic():
+        return _create_visit_invoice_rows(
+            request, active_patient, lines, payment_method=payment_method,
+            payment_account=payment_account, discount=discount,
+            promotion_code=promotion_code, when=when,
+            posting_status=posting_status, notes=notes,
+        )
+
+
+def _create_visit_invoice_rows(request, active_patient, lines, *, payment_method,
+                               payment_account, discount, promotion_code, when,
+                               posting_status, notes):
     subtotal = sum(price for _, _, price, _ in lines)
     invoice = Invoice.objects.create(
         datetime=when or timezone.now(),

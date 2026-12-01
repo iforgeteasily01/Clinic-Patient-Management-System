@@ -75,10 +75,11 @@ from django.utils import timezone
 from ..models import (
     AccountTransfer, ChartOfAccounts, Expense, Invoice, JournalBatch,
     JournalDayLog, JournalStagingBatch, PurchaseInvoice, SalesReturn,
-    StagedJournalEntry, StagedJournalLine, StockOutLog,
+    StagedJournalEntry, StagedJournalLine, StockOutLog, StockReconciliation,
 )
 from .journal_engine import (
     build_expense_legs, build_purchase_legs, build_stock_correction_legs,
+    build_stock_reconciliation_legs,
     build_transfer_legs, reserve_entry_numbers, write_legs,
 )
 from .journal_sweep import _calendar_days, _gather_events
@@ -183,6 +184,14 @@ def fingerprint_document(kind, obj) -> str:
             'stock', obj.pk, obj.out_date, obj.reason, obj.value,
             obj.quantity, obj.item_id, obj.warehouse_id, obj.notes,
         ])
+    if kind == 'opname':
+        # Stored amount, stored direction, stored treatment: any change to the
+        # three is a different entry.
+        return _fingerprint([
+            'opname', obj.pk, obj.adjustment_date, obj.treatment, obj.value,
+            obj.difference, obj.item_id, obj.warehouse_id, obj.status,
+            obj.resolution_notes,
+        ])
     if kind == 'sales_return':
         # The parts list lives with the return logic rather than here, so the
         # hash cannot drift from what the builder actually reads.
@@ -259,6 +268,9 @@ def build_legs_for(kind, obj, *, deduct, sim=None):
         # so preview and commit read the same stored number and the legs are
         # never flagged as estimates.
         return build_stock_correction_legs(obj, create_accounts=deduct)
+    if kind == 'opname':
+        # Value captured when the stock moved — never an estimate.
+        return build_stock_reconciliation_legs(obj, create_accounts=deduct)
     if kind == 'sales_return':
         # FIFO-dependent in the same way the invoice is, but in the other
         # direction: the preview estimates what restocking would cost back and
@@ -276,6 +288,7 @@ SOURCE_TYPE_BY_KIND = {
     'expense':      'expense',
     'stock':        'stock',
     'sales_return': 'sales_return',
+    'opname':       'opname',
 }
 
 MODEL_BY_KIND = {
@@ -285,6 +298,7 @@ MODEL_BY_KIND = {
     'expense':      Expense,
     'stock':        StockOutLog,
     'sales_return': SalesReturn,
+    'opname':       StockReconciliation,
 }
 
 
@@ -297,6 +311,8 @@ def document_label(kind, obj):
         return f'Beban #{obj.pk}'
     if kind == 'stock':
         return f'Koreksi stok #{obj.pk}'
+    if kind == 'opname':
+        return f'Rekonsiliasi opname #{obj.pk}'
     if kind == 'sales_return':
         return obj.return_number or f'Retur #{obj.pk}'
     return f'Transfer #{obj.pk}'

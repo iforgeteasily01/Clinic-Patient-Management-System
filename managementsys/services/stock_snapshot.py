@@ -51,6 +51,7 @@ from ..models import (
     InventoryItem,
     LedgerEntry,
     StockOutLog,
+    StockReconciliation,
     StockSnapshot,
     StockSnapshotLine,
 )
@@ -79,20 +80,32 @@ def gl_inventory_balance():
     return (agg['d'] or ZERO) - (agg['c'] or ZERO)
 
 
+def _unposted_opname_value(surplus):
+    """Resolved opname differences whose stock moved but whose journal has not."""
+    qs = StockReconciliation.objects.filter(
+        status=StockReconciliation.STATUS_RESOLVED, posting_status='unposted', value__gt=0)
+    qs = qs.filter(difference__gt=0) if surplus else qs.filter(difference__lt=0)
+    return qs.aggregate(t=Sum('value'))['t'] or ZERO
+
+
 def unposted_purchase_value():
-    """Value sitting in batches whose purchase invoice the journal has not posted."""
-    return (InventoryBatch.objects
-            .filter(purchase_invoice__posting_status='unposted',
-                    purchase_invoice__is_voided=False)
-            .aggregate(t=Sum('value'))['t'] or ZERO)
+    """Value put into batches that the journal has not yet debited to 1300000:
+    unposted purchases, plus opname surpluses resolved but not yet journalled."""
+    purchases = (InventoryBatch.objects
+                 .filter(purchase_invoice__posting_status='unposted',
+                         purchase_invoice__is_voided=False)
+                 .aggregate(t=Sum('value'))['t'] or ZERO)
+    return purchases + _unposted_opname_value(surplus=True)
 
 
 def unposted_stock_out_value():
-    """FIFO cost already taken out of batches by stock-outs not yet posted."""
-    return (StockOutLog.objects
+    """FIFO cost already taken out of batches but not yet credited to 1300000:
+    stock-outs, plus opname shortages resolved but not yet journalled."""
+    outs = (StockOutLog.objects
             .filter(posting_status='unposted', value__gt=0,
                     reason__in=JOURNALABLE_STOCK_REASONS)
             .aggregate(t=Sum('value'))['t'] or ZERO)
+    return outs + _unposted_opname_value(surplus=False)
 
 
 def stocked_items_q(item_ids):

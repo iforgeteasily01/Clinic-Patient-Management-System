@@ -136,6 +136,7 @@ DOCUMENT_FIELDS = {
     'Expense':         'expense',
     'StockOutLog':     'stock_out_log',
     'SalesReturn':     'sales_return',
+    'StockReconciliation': 'stock_reconciliation',
 }
 
 
@@ -1020,4 +1021,56 @@ def build_stock_correction_legs(log, *, create_accounts=True):
     else:
         legset.add(None, 'credit', amount, legset.memo,
                    pending_account_label='Inventory – Products')
+    return legset
+
+
+# ── Stock-opname reconciliation ───────────────────────────────────────────────
+# A StockReconciliation is one counted difference the clinic has decided on.
+# Its value was captured when the stock actually moved (``stock_reconciliation
+# .resolve``): the FIFO cost drawn for a shortage, the latest purchase cost of
+# the units found for a surplus. The treatment picks the non-inventory side:
+#
+#     shortage   Dr  5100000 HPP | 5000900 Koreksi    Cr  1300000 Inventory
+#     surplus    Dr  1300000 Inventory                Cr  5100000 HPP | 5000900 Koreksi
+#
+# A surplus credited to HPP lowers the cost of sales — stock the books had
+# written off as sold turned out still to be on the shelf. Like a stock
+# correction the amount is stored, so the legs are never estimates.
+
+def stock_reconciliation_memo(case):
+    item = getattr(case, 'item', None)
+    label = f'[{item.code}] {item.name}' if item is not None else f'Item #{case.item_id}'
+    kind = 'Susut' if case.difference < 0 else 'Lebih'
+    memo = (f'Rekonsiliasi opname #{case.session_id} ({kind} '
+            f'{abs(case.difference).normalize():f}, {case.get_treatment_display()}) – {label}')
+    if case.resolution_notes:
+        memo = f'{memo} – {case.resolution_notes.strip()}'
+    return memo[:255]
+
+
+def build_stock_reconciliation_legs(case, *, create_accounts=True):
+    """Double-entry for one resolved opname difference, computed and not written.
+
+    Empty for an open case or one worth nothing. ``create_accounts`` is accepted
+    for symmetry and ignored: both counter accounts are seeded COA rows, and a
+    missing one is surfaced as a pending leg rather than conjured back.
+    """
+    legset = LegSet(memo=stock_reconciliation_memo(case))
+    amount = Decimal(case.value or 0).quantize(CENT)
+    number = case.account_number
+    if amount <= 0 or not number:
+        return legset
+
+    counter = ChartOfAccounts.objects.filter(account_number=number).first()
+    inventory = _sysacct(ACC_INVENTORY)
+    shortage = case.difference < 0
+    for account, side, label in (
+        (counter, 'debit' if shortage else 'credit', f'Akun {number}'),
+        (inventory, 'credit' if shortage else 'debit', 'Inventory – Products'),
+    ):
+        if account is None:
+            legset.add(None, side, amount, legset.memo, pending_account_label=label)
+            legset.warnings.append(f'{label} tidak ditemukan di Chart of Accounts.')
+        else:
+            legset.add(account, side, amount, legset.memo)
     return legset

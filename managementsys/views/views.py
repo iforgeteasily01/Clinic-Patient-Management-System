@@ -132,8 +132,13 @@ from .stock_opname_page import (
     StockOpnameSessionListCreateView,
     StockOpnameSessionDetailView,
     StockOpnameCompleteView,
+    StockOpnameBookQuantitiesView,
     StockOpnameTemplateView,
     StockOpnameTemplateSampleView,
+)
+from .stock_reconciliation_page import (
+    StockReconciliationListView,
+    StockReconciliationResolveView,
 )
 from .accounting_page import (
     AccountingDashboardView,

@@ -14,9 +14,9 @@ from ..models import (
     AppUser, AuditLog,
     StockOpnameSession, StockOpnameItem, Warehouse,
     StockOpnameTemplate, StockOpnameTemplateItem,
-    InventoryItem, InventoryBatch,
+    InventoryItem, InventoryBatch, StockReconciliation,
 )
-from .inventory_page import _fifo_deduct
+from ..services.stock_reconciliation import book_quantities, create_cases
 
 
 def _actor(request):
@@ -49,9 +49,23 @@ def _serialize_session_detail(session):
                 'shelf2_qty': it.shelf2_qty,
                 'system_qty': it.system_qty,
                 'is_loss': it.is_loss,
+                'notes': it.notes,
+                'reconciliation': _case_brief(getattr(it, 'reconciliation', None)),
             }
             for it in items
         ],
+    }
+
+
+def _case_brief(case):
+    if case is None:
+        return None
+    return {
+        'id': case.id,
+        'status': case.status,
+        'treatment': case.treatment,
+        'treatment_label': case.get_treatment_display() if case.treatment else '',
+        'value': str(case.value),
     }
 
 
@@ -63,7 +77,7 @@ def _detail_qs(pk):
             Prefetch(
                 'items',
                 queryset=StockOpnameItem.objects
-                    .select_related('item', 'warehouse')
+                    .select_related('item', 'warehouse', 'reconciliation')
                     .order_by('item__code'),
             )
         )
@@ -89,7 +103,10 @@ def _save_items(session, warehouse_id, items_data, merge=False):
             s1 = inc_s1 if inc_s1 > 0 else (ex.shelf1_qty if ex else 0)
             s2 = inc_s2 if inc_s2 > 0 else (ex.shelf2_qty if ex else 0)
         else:
+            ex = None
             s1, s2 = inc_s1, inc_s2
+        # A caller that does not send notes (older clients) keeps what is stored.
+        notes = (row['notes'] or '').strip() if 'notes' in row else (ex.notes if ex else '')
         StockOpnameItem.objects.update_or_create(
             session=session,
             item_id=item_id,
@@ -97,8 +114,13 @@ def _save_items(session, warehouse_id, items_data, merge=False):
             defaults={
                 'shelf1_qty': s1,
                 'shelf2_qty': s2,
-                'system_qty': int(row.get('system_qty') or 0),
-                'is_loss': bool(row.get('is_loss', False)),
+                # A book quantity can dip below zero (legacy sales larger than
+                # the stock); the column is unsigned, and "expect none" is the
+                # honest reading of it.
+                'system_qty': max(0, int(Decimal(str(row.get('system_qty') or 0)))),
+                # Legacy flag — completion no longer writes anything off.
+                'is_loss': False,
+                'notes': notes,
             },
         )
 
@@ -211,6 +233,15 @@ class StockOpnameSessionDetailView(APIView):
 
 
 class StockOpnameCompleteView(APIView):
+    """Close a count. Moves no stock.
+
+    Every row whose physical count differs from its book quantity becomes an
+    open ``StockReconciliation``; the decision about each — COGS or correction
+    journal — is made on the reconciliation page, and only that decision moves
+    stock and value. (Before migration 0123 rows ticked ``is_loss`` were
+    FIFO-deducted here and the cost was thrown away.)
+    """
+
     def post(self, request, pk):
         try:
             session = StockOpnameSession.objects.get(pk=pk)
@@ -223,43 +254,20 @@ class StockOpnameCompleteView(APIView):
         data = request.data
         warehouse_id = data.get('warehouse_id') or session.warehouse_id
         items_data = data.get('items', [])
-        loss_item_ids = {int(row['item_id']) for row in items_data if row.get('is_loss')}
 
         with transaction.atomic():
+            session = StockOpnameSession.objects.select_for_update().get(pk=pk)
+            if session.status == 'completed':
+                return Response({'error': 'Sesi sudah diselesaikan.'}, status=400)
             _save_items(session, warehouse_id, items_data, merge=True)
-
-            session.items.filter(item_id__in=loss_item_ids).update(is_loss=True)
-            session.items.exclude(item_id__in=loss_item_ids).update(is_loss=False)
-
-            total_loss_qty = 0
-            total_loss_cogs = Decimal('0')
-
-            for opname_item in session.items.select_related('item').filter(is_loss=True):
-                physical = opname_item.shelf1_qty + opname_item.shelf2_qty
-                shortage = opname_item.system_qty - physical
-                if shortage <= 0:
-                    continue
-
-                shortfall, cogs = _fifo_deduct(opname_item.item_id, int(warehouse_id), Decimal(shortage))
-                total_loss_qty += shortage - shortfall
-                total_loss_cogs += cogs
-
-                AuditLog.objects.create(
-                    performed_by=_actor(request),
-                    action='UPDATE',
-                    entity_type='StockOpnameLoss',
-                    entity_id=str(session.id),
-                    description=(
-                        f'Stok opname #{session.id}: item #{opname_item.item_id} '
-                        f'dicatat susut {shortage} {opname_item.item.unit_small} '
-                        f'(HPP Rp {cogs:,.0f}).'
-                    ),
-                )
-
+            if 'notes' in data:
+                session.notes = (data['notes'] or '').strip()
             session.status = 'completed'
             session.completed_at = timezone.now()
             session.save()
+            cases = create_cases(session)
 
+        shortages = sum(1 for c in cases if c.difference < 0)
         AuditLog.objects.create(
             performed_by=_actor(request),
             action='CREATE',
@@ -267,11 +275,30 @@ class StockOpnameCompleteView(APIView):
             entity_id=str(session.id),
             description=(
                 f'Stok opname #{session.id} oleh {session.conducted_by} '
-                f'pada {session.date} diselesaikan. '
-                f'Total susut: {total_loss_qty} unit (HPP Rp {total_loss_cogs:,.0f}).'
+                f'pada {session.date} diselesaikan. {len(cases)} selisih '
+                f'({shortages} kurang, {len(cases) - shortages} lebih) '
+                'dikirim ke rekonsiliasi stok.'
             ),
         )
-        return Response(_serialize_session_detail(_detail_qs(pk)))
+        body = _serialize_session_detail(_detail_qs(pk))
+        body['reconciliation_cases'] = len(cases)
+        return Response(body)
+
+
+class StockOpnameBookQuantitiesView(APIView):
+    """``{item_id: qty}`` a count of one warehouse should find.
+
+    The count is compared against this, not raw batch stock: sales still waiting
+    for the journal run have left the shelf but not the batches, and differences
+    already open on the reconciliation page must not be raised twice.
+    """
+
+    def get(self, request):
+        warehouse_id = request.GET.get('warehouse_id')
+        if not warehouse_id:
+            return Response({'error': 'warehouse_id wajib diisi.'}, status=400)
+        book = book_quantities(int(warehouse_id))
+        return Response({str(k): str(v) for k, v in book.items()})
 
 
 class StockOpnameTemplateView(APIView):

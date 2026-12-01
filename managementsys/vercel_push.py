@@ -1,49 +1,213 @@
+"""Fire-and-forget event push to the Vercel dashboard (cpms-dashboard-api).
+
+The dashboard and the Medya mobile app read only what arrives here, so three
+rules hold:
+
+* **Invoices are pushed after commit, from the committed rows.** Every creation
+  path does ``Invoice.objects.create()`` and only then ``bulk_create``s the
+  lines and split tenders, so a payload built inside ``post_save`` always had
+  an empty item list. See ``schedule_invoice_push``.
+* **An invoice number is an upsert key.** An edit re-sends the same number and
+  the dashboard keeps the newest copy; a void sends ``invoice_voided`` and the
+  dashboard drops the sale.
+* **A push never fails a request.** It runs on a daemon thread and only logs.
+"""
 import json
 import logging
 import os
 import threading
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
-VERCEL_INGEST_URL = os.environ.get(
-    'VERCEL_INGEST_URL',
-    'https://cpms-dashboard-api.vercel.app/api/ingest',
-)
-VERCEL_INGEST_SECRET = os.environ.get('VERCEL_INGEST_SECRET', '')
+# The dashboard purges events older than this, so anything older would be
+# deleted the moment it landed. Keep in step with RETENTION_DAYS in
+# cpms-dashboard-api/api/ingest.js.
+DASHBOARD_RETENTION_DAYS = 40
+
+
+def ingest_url() -> str:
+    explicit = os.environ.get('VERCEL_INGEST_URL', '').strip()
+    if explicit:
+        return explicit
+    base = (getattr(settings, 'CPMS_VERCEL_URL', '') or '').rstrip('/')
+    return f'{base}/api/ingest' if base else ''
+
+
+def ingest_secret() -> str:
+    # CPMS_INGEST_SECRET is the documented key (also used by tickets and the
+    # reservation poller). VERCEL_INGEST_SECRET is the name this module used to
+    # read, kept so an older .env keeps working.
+    return (
+        getattr(settings, 'CPMS_INGEST_SECRET', '')
+        or os.environ.get('VERCEL_INGEST_SECRET', '')
+    )
+
+
+def send(payload: dict, timeout: float = 8):
+    """POST one event synchronously. Returns (ok, detail)."""
+    url, secret = ingest_url(), ingest_secret()
+    if not secret:
+        return False, 'CPMS_INGEST_SECRET is not set'
+    if not url:
+        return False, 'CPMS_VERCEL_URL is not set'
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode('utf-8'),
+        headers={'Content-Type': 'application/json', 'x-cpms-secret': secret},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode('utf-8', errors='replace')
+            if resp.status != 200:
+                return False, f'HTTP {resp.status}: {body[:200]}'
+            return True, body[:200]
+    except Exception as exc:  # urllib raises HTTPError for 4xx/5xx too
+        return False, str(exc)
 
 
 def _post(payload: dict):
-    if not VERCEL_INGEST_SECRET:
-        logger.warning('[vercel_push] VERCEL_INGEST_SECRET not set — skipping push.')
+    ok, detail = send(payload)
+    if not ok:
+        logger.warning('[vercel_push] %s push failed: %s', payload.get('event_type'), detail)
+
+
+def push(event_type: str, patient_name: str | None, patient_no: str | None,
+         payload: dict, *, timestamp: datetime | None = None):
+    if not ingest_secret():
+        logger.debug('[vercel_push] CPMS_INGEST_SECRET not set — skipping push.')
         return
-
-    try:
-        body = json.dumps(payload).encode('utf-8')
-        req = urllib.request.Request(
-            VERCEL_INGEST_URL,
-            data=body,
-            headers={
-                'Content-Type':  'application/json',
-                'x-cpms-secret': VERCEL_INGEST_SECRET,
-            },
-            method='POST',
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            if resp.status != 200:
-                logger.warning('[vercel_push] Unexpected status %s', resp.status)
-    except Exception as exc:
-        logger.warning('[vercel_push] Push failed: %s', exc)
-
-
-def push(event_type: str, patient_name: str | None, patient_no: str | None, payload: dict):
+    when = timestamp or datetime.now(dt_timezone.utc)
     data = {
         'event_type':   event_type,
-        'timestamp':    datetime.now(timezone.utc).isoformat(),
+        'timestamp':    when.isoformat(),
         'patient_name': patient_name,
         'patient_no':   patient_no,
         'payload':      payload,
     }
-    thread = threading.Thread(target=_post, args=(data,), daemon=True)
-    thread.start()
+    threading.Thread(target=_post, args=(data,), daemon=True).start()
+
+
+# ── Invoices ─────────────────────────────────────────────────────────────────
+
+def _is_imported(invoice_number: str | None) -> bool:
+    from .accounting_checks import IMPORTED_INVOICE_PREFIX
+    return (invoice_number or '').startswith(IMPORTED_INVOICE_PREFIX)
+
+
+def build_invoice_event(invoice) -> dict | None:
+    """The ``invoice_completed`` event for a committed invoice, or None to skip.
+
+    Skipped: voided invoices, iPos imports (history from another system, not
+    clinic activity today), and anything older than the dashboard keeps.
+    """
+    if invoice.is_voided or _is_imported(invoice.invoice_number):
+        return None
+    when = invoice.datetime or timezone.now()
+    if when < timezone.now() - timedelta(days=DASHBOARD_RETENTION_DAYS):
+        return None
+
+    if invoice.patient_no_id and invoice.patient_no:
+        patient_name = invoice.patient_no.name
+        patient_no = invoice.patient_no.patient_no
+    else:
+        patient_name = patient_no = None
+
+    def tender_name(method, account):
+        if method is not None:
+            return method.name
+        if account is not None:
+            return account.name
+        return None
+
+    primary_name = tender_name(invoice.payment_method, invoice.payment_account)
+
+    # Split tenders are stored only for a genuine split; a single-method
+    # invoice has no rows and settles its whole total on the invoice's method.
+    payments = [
+        {'name': tender_name(p.payment_method, p.payment_account) or 'Unknown',
+         'amount': str(p.amount)}
+        for p in invoice.payments.all()
+    ] or [{'name': primary_name or 'Unknown', 'amount': str(invoice.grand_total)}]
+
+    items = []
+    for line in invoice.items.all():
+        item = line.item if line.item_id else None
+        category = (
+            item.item_category.name
+            if item is not None and item.item_category_id and item.item_category
+            else 'Uncategorised'
+        )
+        items.append({
+            'name':     item.name if item is not None else (line.item_name or 'Unknown'),
+            'category': category,
+            'qty':      str(line.quantity),
+            'price':    str(line.price),
+        })
+
+    return {
+        'patient_name': patient_name,
+        'patient_no':   patient_no,
+        'timestamp':    when,
+        'payload': {
+            'invoice_number':      invoice.invoice_number,
+            'grand_total':         str(invoice.grand_total),
+            'payment_method_name': primary_name,
+            'payments':            payments,
+            'items':               items,
+        },
+    }
+
+
+def push_invoice(invoice_pk: int):
+    from .models import Invoice
+    invoice = (
+        Invoice.objects
+        .select_related('patient_no', 'payment_method', 'payment_account')
+        .prefetch_related(
+            'items__item__item_category',
+            'payments__payment_method', 'payments__payment_account',
+        )
+        .filter(pk=invoice_pk)
+        .first()
+    )
+    if invoice is None:
+        return
+    event = build_invoice_event(invoice)
+    if event is None:
+        return
+    push('invoice_completed', event['patient_name'], event['patient_no'],
+         event['payload'], timestamp=event['timestamp'])
+
+
+def schedule_invoice_push(invoice_pk: int):
+    """Push an invoice once the surrounding transaction commits.
+
+    Callers must create the invoice's lines inside the same atomic block —
+    outside one, on_commit runs immediately and the lines are not there yet.
+    """
+    if not ingest_secret():
+        return
+    transaction.on_commit(lambda: _safe(push_invoice, invoice_pk))
+
+
+def schedule_invoice_void_push(invoice_number: str, patient_no: str | None = None):
+    if not ingest_secret() or _is_imported(invoice_number):
+        return
+    transaction.on_commit(lambda: push(
+        'invoice_voided', None, patient_no, {'invoice_number': invoice_number},
+    ))
+
+
+def _safe(fn, *args):
+    try:
+        fn(*args)
+    except Exception:
+        logger.exception('[vercel_push] could not build event')

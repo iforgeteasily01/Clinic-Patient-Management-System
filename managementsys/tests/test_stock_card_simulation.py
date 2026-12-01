@@ -36,7 +36,8 @@ import pytest
 from django.urls import reverse
 
 from managementsys.models import (
-    InventoryBatch, JAKARTA_TZ, Patient, PencacahanRecord, StockOutLog, Supplier,
+    InventoryBatch, JAKARTA_TZ, Patient, PencacahanRecord, StockOutLog, StockReconciliation,
+    Supplier,
 )
 
 from .factories import ChartOfAccountsFactory, InventoryItemFactory, WarehouseFactory
@@ -373,16 +374,49 @@ class Sim:
             return
         sid = res.json()['id']
         res = self.api.post(reverse('stock-opname-complete', args=[sid]),
-                            {'items': [dict(row, is_loss=True)]}, format='json')
-        if self._ok(res, 'opname'):
-            self.expected[it.id][('opname', sid)] = dict(
-                kind='opname', doc=('stock_opname', sid), qty=-Decimal(shortage),
-                status='applied', wh=wh.id, patient=None)
+                            {'items': [row]}, format='json')
+        if not self._ok(res, 'opname'):
+            return
+        # Completion moves nothing; the difference waits for a decision.
+        case = StockReconciliation.objects.get(session_id=sid)
+        treatment = self.rng.choice(['cogs', 'correction'])
+        res = self.api.post(reverse('stock-reconciliation-resolve'),
+                            {'ids': [case.id], 'treatment': treatment}, format='json')
+        if self._ok(res, 'opname_resolve'):
+            self.expected[it.id][('stock_reconciliation', case.id)] = dict(
+                kind='opname_adj', doc=('stock_reconciliation', case.id),
+                qty=-Decimal(shortage), status='applied', wh=wh.id, patient=None)
+
+    def opname_surplus(self):
+        it, wh = self.rng.choice(self.items), self.rng.choice(self.whs)
+        system = self.free(it.id, wh.id)
+        if system < 0:
+            return
+        extra = self.rng.randint(1, 5)
+        row = {'item_id': it.id, 'shelf1_qty': system + extra, 'shelf2_qty': 0,
+               'system_qty': system, 'notes': 'ketemu di rak belakang'}
+        res = self.api.post('/api/stock-opname/', {
+            'date': _today().isoformat(), 'conducted_by': 'Sim', 'warehouse_id': wh.id,
+            'items': [row]}, format='json')
+        if not self._ok(res, 'opname_surplus_draft'):
+            return
+        sid = res.json()['id']
+        res = self.api.post(reverse('stock-opname-complete', args=[sid]),
+                            {'items': [row]}, format='json')
+        if not self._ok(res, 'opname_surplus'):
+            return
+        case = StockReconciliation.objects.get(session_id=sid)
+        res = self.api.post(reverse('stock-reconciliation-resolve'),
+                            {'ids': [case.id], 'treatment': 'cogs'}, format='json')
+        if self._ok(res, 'opname_surplus_resolve'):
+            self.expected[it.id][('stock_reconciliation', case.id)] = dict(
+                kind='opname_adj', doc=('stock_reconciliation', case.id),
+                qty=Decimal(extra), status='applied', wh=wh.id, patient=None)
 
     OPS = [(stock_in, 6), (purchase, 5), (purchase_edit, 2), (purchase_void, 1),
            (sale, 14), (journal, 5), (invoice_edit, 3), (invoice_void, 2),
            (sales_return, 4), (return_void, 2), (stock_out, 4), (pencacahan, 2),
-           (production, 2), (opname, 2)]
+           (production, 2), (opname, 2), (opname_surplus, 1)]
 
     def step(self):
         ops, weights = zip(*self.OPS)
@@ -519,7 +553,14 @@ def test_random_clinic_history_matches_the_card(manager_api, sim_accounts, seed)
 def test_a_sale_larger_than_the_shelf_shows_up_as_the_gap(manager_api, stock, gl_accounts):
     """Two pending sales together exceed the 100 on hand. FIFO deducts what is
     there and drops the rest, so the batches hit zero while the history says
-    -20 — and the card must report exactly that 20, not paper over it."""
+    -20 — and the card must report exactly that 20, not paper over it.
+
+    The sale guard refuses the second sale at the till today, so a temporary
+    batch lets it through and is then removed — the shape left by invoices that
+    predate the guard."""
+    extra = InventoryBatch.objects.create(
+        item=stock['item'], warehouse=stock['warehouse'], input_date=_today(),
+        quantity_initial=20, quantity_remaining=20, value=0)
     for qty in (60, 60):
         res = manager_api.post(reverse('invoice-create'), {
             'warehouse_id': stock['warehouse'].id,
@@ -528,6 +569,7 @@ def test_a_sale_larger_than_the_shelf_shows_up_as_the_gap(manager_api, stock, gl
             'items': [{'item_id': stock['item'].id, 'price': '10000', 'quantity': qty}],
         }, format='json')
         assert res.status_code == 201, res.content
+    extra.delete()
     manager_api.post(reverse('accounting-journal-run'),
                      {'date_to': datetime.date.today().isoformat()}, format='json')
 

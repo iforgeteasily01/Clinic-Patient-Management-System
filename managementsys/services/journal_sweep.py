@@ -31,7 +31,7 @@ from django.utils import timezone
 
 from ..models import (
     AccountTransfer, Expense, Invoice, JournalBatch, JournalDayLog,
-    PurchaseInvoice, SalesReturn, StockOutLog,
+    PurchaseInvoice, SalesReturn, StockOutLog, StockReconciliation,
 )
 
 # Reasons whose cost reaches the P&L. Derived from the model's own mapping so
@@ -111,6 +111,16 @@ def _gather_events(date_to, date_from=None):
         **_since('datetime__date', date_from),
     ).select_related('invoice'):
         add(r.datetime.date(), 'sales_return', r)
+
+    # Resolved stock-opname differences. Open cases have moved nothing and
+    # zero-value ones are born 'posted', so only cases with a value arrive here.
+    # Dated the day the stock actually moved, not the day it was counted.
+    for c in StockReconciliation.objects.filter(
+        posting_status='unposted', status=StockReconciliation.STATUS_RESOLVED,
+        value__gt=0, adjustment_date__lte=date_to,
+        **_since('adjustment_date', date_from),
+    ).select_related('item'):
+        add(c.adjustment_date, 'opname', c)
 
     return by_date
 

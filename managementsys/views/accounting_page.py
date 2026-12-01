@@ -66,7 +66,8 @@ from ..services.journal_engine import (
     _apply_purchase_balance as _apply_balance,
     _ensure_price_variance_account, _post_expense_accrual, _post_expense_le, _post_le,
     _post_purchase_accrual, _post_purchase_price_variance, _unpost_expense,
-    _unpost_purchase, build_stock_correction_legs, expense_credit_account,
+    _unpost_purchase, build_stock_correction_legs, build_stock_reconciliation_legs,
+    expense_credit_account,
     expense_credit_memo, expense_leg_memo, is_date_posted, legset_from_entry,
     post_account_transfer, reserve_entry_numbers, reverse_legset, write_legs,
 )
@@ -2179,6 +2180,18 @@ def _post_stock_correction_for_run(log):
     log.save(update_fields=['posting_status'])
 
 
+def _post_stock_reconciliation_for_run(case):
+    """Post a resolved stock-opname difference and flip it to 'posted'.
+
+    The stock already moved when the case was resolved; this only books the
+    value captured then against the account its treatment names.
+    """
+    legset = build_stock_reconciliation_legs(case)
+    write_legs(legset, date=case.adjustment_date, source_type='opname', document=case)
+    case.posting_status = 'posted'
+    case.save(update_fields=['posting_status'])
+
+
 def _post_sales_return_for_run(sales_return):
     """Post a sales return and flip it to 'posted'.
 
@@ -2204,6 +2217,7 @@ _RUN_POSTERS = {
     'transfer': _post_transfer_for_run,
     'stock': _post_stock_correction_for_run,
     'sales_return': _post_sales_return_for_run,
+    'opname': _post_stock_reconciliation_for_run,
 }
 
 

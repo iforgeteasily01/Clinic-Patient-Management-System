@@ -197,7 +197,10 @@ urlpatterns = [
     path('api/stock-opname/', views.StockOpnameSessionListCreateView.as_view(), name='stock-opname-list'),
     path('api/stock-opname/<int:pk>/', views.StockOpnameSessionDetailView.as_view(), name='stock-opname-detail'),
     path('api/stock-opname/<int:pk>/complete/', views.StockOpnameCompleteView.as_view(), name='stock-opname-complete'),
+    path('api/stock-opname/book-quantities/', views.StockOpnameBookQuantitiesView.as_view(), name='stock-opname-book-quantities'),
     path('api/stock-opname/template/', views.StockOpnameTemplateView.as_view(), name='stock-opname-template'),
+    path('api/inventory/reconciliation/', views.StockReconciliationListView.as_view(), name='stock-reconciliation-list'),
+    path('api/inventory/reconciliation/resolve/', views.StockReconciliationResolveView.as_view(), name='stock-reconciliation-resolve'),
     path('api/stock-opname/template/sample/', views.StockOpnameTemplateSampleView.as_view(), name='stock-opname-template-sample'),
 
     # Reports

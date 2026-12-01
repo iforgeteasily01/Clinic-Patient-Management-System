@@ -18,7 +18,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from managementsys.models import (
-    Invoice, JournalDayLog, JournalEntry, JournalStagingBatch, LedgerEntry,
+    InventoryBatch, Invoice, JournalDayLog, JournalEntry, JournalStagingBatch, LedgerEntry,
     StagedJournalEntry,
 )
 from managementsys.services import journal_preview
@@ -196,8 +196,17 @@ class TestPreviewSimulatesFifoAcrossDocuments:
         on_hand = int(stock["batch"].quantity_remaining)
         _create_invoice(auth_api, stock, gl_accounts,
                         dt=datetime.datetime(2026, 7, 1, 10, 0), quantity=on_hand)
+        # The sale guard would refuse the second sale outright. A temporary batch
+        # lets it through; removing it again leaves two invoices competing for
+        # one batch — the state the simulation exists for (legacy invoices, or
+        # stock that left by another door after the sale).
+        extra = InventoryBatch.objects.create(
+            item=stock["item"], warehouse=stock["warehouse"],
+            input_date=datetime.date(2026, 7, 1), quantity_initial=on_hand,
+            quantity_remaining=on_hand, value=0)
         _create_invoice(auth_api, stock, gl_accounts,
                         dt=datetime.datetime(2026, 7, 2, 10, 0), quantity=on_hand)
+        extra.delete()
 
         _preview(None, datetime.date(2026, 7, 31))
 

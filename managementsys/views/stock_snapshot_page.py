@@ -248,8 +248,8 @@ def _snapshot_summary(snap, base):
         ['Saldo GL Persediaan (1300000)',
          float(rec['gl_balance']) if rec['gl_balance'] is not None else 'Tidak ada'],
         ['Selisih batch − GL', float(rec['difference']) if rec['difference'] is not None else ''],
-        ['+ Pembelian belum dijurnal', float(snap.unposted_purchase_value)],
-        ['− Stok keluar belum dijurnal', float(snap.unposted_stock_out_value)],
+        ['+ Pembelian & surplus opname belum dijurnal', float(snap.unposted_purchase_value)],
+        ['− Stok keluar & susut opname belum dijurnal', float(snap.unposted_stock_out_value)],
         ['Selisih tak terjelaskan',
          float(rec['unexplained_difference']) if rec['unexplained_difference'] is not None else ''],
     ]

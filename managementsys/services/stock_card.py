@@ -56,6 +56,7 @@ from ..models import (
     SalesReturnItem,
     StockOpnameItem,
     StockOutLog,
+    StockReconciliation,
 )
 
 ZERO = Decimal('0')
@@ -72,6 +73,7 @@ KIND_LABELS = {
     'stock_in':       'Stok Masuk',
     'stock_out':      'Stok Keluar',
     'opname':         'Susut Stok Opname',
+    'opname_adj':     'Rekonsiliasi Opname',
     'production_in':  'Hasil Produksi',
     'production_out': 'Bahan Produksi',
     'pencacahan_in':  'Pencacahan (Masuk)',
@@ -255,6 +257,31 @@ def item_movements(item, *, warehouse_id: int | None = None) -> list[Movement]:
         .order_by('created_at', 'id')
     )
     unlinked = [b for b in batches if b.purchase_invoice_id is None]
+
+    # Opname reconciliations. A surplus created its batch and holds a direct
+    # link to it, so that batch is claimed here and not listed as a stock-in.
+    # Open cases have moved nothing and are not movements yet.
+    recs = (StockReconciliation.objects
+            .filter(item=item, status=StockReconciliation.STATUS_RESOLVED)
+            .select_related('warehouse', 'session', 'resolved_by'))
+    for rec in recs:
+        if rec.batch_id:
+            unlinked = [b for b in unlinked if b.id != rec.batch_id]
+        if rec.difference > 0 and not rec.batch_id:
+            continue    # its batch was deleted; nothing on the shelf to explain
+        note = (f'Opname #{rec.session_id} tgl {rec.session.date:%d-%m-%Y}: sistem '
+                f'{rec.system_qty.normalize():f}, fisik {rec.physical_qty.normalize():f} '
+                f'· {rec.get_treatment_display()}')
+        if rec.resolution_notes:
+            note = f'{note} — {rec.resolution_notes}'
+        out.append(Movement(
+            kind='opname_adj', date=rec.adjustment_date,
+            at=_at(rec.adjustment_date, rec.resolved_at),
+            quantity=Decimal(rec.difference), warehouse=rec.warehouse,
+            doc_type='stock_reconciliation', doc_id=rec.id,
+            doc_number=f'Rekonsiliasi #{rec.id}',
+            note=note, actor=_name(rec.resolved_by),
+        ))
 
     # Purchases: one row per (invoice, warehouse). An edit after a sale splits a
     # line into a fully-drawn "frozen" batch plus an on-hand batch; together

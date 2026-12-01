@@ -4,7 +4,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth.hashers import check_password, make_password
-from django.db import models
+from django.db import IntegrityError, models, transaction
 from django.db.models import Max, Min, Avg, Sum, Count
 from django.utils import timezone
 
@@ -702,13 +702,42 @@ class Invoice(models.Model):
     def __str__(self):
         return self.invoice_number
 
+    NUMBER_ATTEMPTS = 50
+
+    @staticmethod
+    def _next_number_suffix(base):
+        # Highest suffix used today + 1. COUNT + 1 reissues an existing number
+        # whenever the day's numbers have a gap.
+        top = 0
+        for number in Invoice.objects.filter(
+                invoice_number__startswith=f'{base}-').values_list('invoice_number', flat=True):
+            tail = number[len(base) + 1:]
+            if tail.isdigit():
+                top = max(top, int(tail))
+        return top + 1
+
     def save(self, *args, **kwargs):
-        if not self.invoice_number:
-            today = timezone.now().strftime("%Y%m%d")
-            base = f"INV-{today}"
-            count = Invoice.objects.filter(invoice_number__startswith=base).count()
-            self.invoice_number = f"{base}-{count + 1}"
-        super().save(*args, **kwargs)
+        if self.invoice_number:
+            return super().save(*args, **kwargs)
+
+        # Two invoices created at the same moment both read the same "next"
+        # number, and the second insert failed on the unique constraint (500,
+        # sale lost). When the number turns out to be taken, take the next one
+        # and try again until the insert goes through. Each attempt runs in its
+        # own savepoint so a collision does not poison the caller's transaction.
+        base = f"INV-{timezone.now().strftime('%Y%m%d')}"
+        for attempt in range(self.NUMBER_ATTEMPTS):
+            # + attempt: a competing insert that is not committed yet is invisible
+            # to the max() but still blocks the number, so step past it.
+            self.invoice_number = f"{base}-{self._next_number_suffix(base) + attempt}"
+            try:
+                with transaction.atomic():
+                    return super().save(*args, **kwargs)
+            except IntegrityError:
+                if (attempt + 1 == self.NUMBER_ATTEMPTS
+                        or not Invoice.objects.filter(invoice_number=self.invoice_number).exists()):
+                    self.invoice_number = ''
+                    raise
 
 
 class InvoiceItem(models.Model):
@@ -959,6 +988,7 @@ class LedgerEntry(models.Model):
     expense          = models.ForeignKey('Expense', on_delete=models.SET_NULL, null=True, blank=True, related_name='ledger_entries')
     stock_out_log    = models.ForeignKey('StockOutLog', on_delete=models.SET_NULL, null=True, blank=True, related_name='ledger_entries')
     sales_return     = models.ForeignKey('SalesReturn', on_delete=models.SET_NULL, null=True, blank=True, related_name='ledger_entries')
+    stock_reconciliation = models.ForeignKey('StockReconciliation', on_delete=models.SET_NULL, null=True, blank=True, related_name='ledger_entries')
     reconciliation   = models.ForeignKey('BankReconciliation', on_delete=models.SET_NULL, null=True, blank=True, related_name='cleared_entries', db_index=True)
     # Denormalised from the source document at posting time by
     # ``journal_engine.write_legs``. Kept on the line (not only on the entry)
@@ -1594,10 +1624,102 @@ class StockOpnameItem(models.Model):
     shelf1_qty = models.PositiveIntegerField(default=0)
     shelf2_qty = models.PositiveIntegerField(default=0)
     system_qty = models.PositiveIntegerField(default=0)
+    # Legacy: before migration 0123 a ticked row was written off at completion
+    # (FIFO deducted, no journal). Completion now sends every difference to
+    # StockReconciliation instead and leaves this False; old rows keep it so the
+    # kartu stok can still show the shortages they took.
     is_loss = models.BooleanField(default=False)
+    # The counter's explanation for a difference ("tumpah", "belum diinput"…).
+    # Optional; carried onto the reconciliation case.
+    notes = models.TextField(blank=True, default='')
 
     class Meta:
         unique_together = [('session', 'item', 'warehouse')]
+
+
+class StockReconciliation(models.Model):
+    """One stock-opname difference, and what the clinic decided to do about it.
+
+    Completing an opname no longer touches stock. Every counted row whose
+    physical quantity differs from the book quantity becomes one of these,
+    ``open``, and waits on ``/inventory/reconciliation`` for a decision. Only
+    the decision moves stock and value:
+
+    * **shortage** (``difference < 0``): FIFO-deducts the missing units; the
+      cost drawn is ``value``.
+    * **surplus** (``difference > 0``): creates a batch for the extra units,
+      valued at the item's latest purchase unit cost (``value``; zero when the
+      item was never purchased).
+
+    The treatment picks the other side of the journal, against Inventory
+    1300000 — ``TREATMENT_ACCOUNTS``. *cogs* lands in 5100000 and so moves the
+    cost of sales; *correction* lands in the fixed correction account 5000900.
+
+    A resolved case is a journal document like ``StockOutLog``: swept by the
+    preview → review → commit run on ``adjustment_date`` (source type
+    ``opname``). A zero-value case has nothing to post and is born 'posted'.
+    """
+
+    STATUS_OPEN = 'open'
+    STATUS_RESOLVED = 'resolved'
+    STATUS_CHOICES = [(STATUS_OPEN, 'Belum diputuskan'), (STATUS_RESOLVED, 'Selesai')]
+
+    TREATMENT_COGS = 'cogs'
+    TREATMENT_CORRECTION = 'correction'
+    TREATMENT_CHOICES = [
+        (TREATMENT_COGS, 'Masuk HPP'),
+        (TREATMENT_CORRECTION, 'Jurnal koreksi'),
+    ]
+    # treatment -> ChartOfAccounts.account_number on the non-inventory side.
+    TREATMENT_ACCOUNTS = {
+        TREATMENT_COGS: 5100000,        # Cost of Products Sold
+        TREATMENT_CORRECTION: 5000900,  # Koreksi/Obat Rusak/ED
+    }
+
+    session = models.ForeignKey(StockOpnameSession, on_delete=models.CASCADE, related_name='reconciliations')
+    opname_item = models.OneToOneField(StockOpnameItem, on_delete=models.CASCADE, related_name='reconciliation')
+    item = models.ForeignKey(InventoryItem, on_delete=models.PROTECT, related_name='stock_reconciliations')
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name='stock_reconciliations')
+    system_qty = models.DecimalField(max_digits=14, decimal_places=4)
+    physical_qty = models.DecimalField(max_digits=14, decimal_places=4)
+    # physical − system: negative is a shortage, positive a surplus. Never 0.
+    difference = models.DecimalField(max_digits=14, decimal_places=4)
+
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=STATUS_OPEN, db_index=True)
+    treatment = models.CharField(max_length=12, choices=TREATMENT_CHOICES, blank=True, default='')
+    # The day stock actually moved, and the journal date. Set on resolution.
+    adjustment_date = models.DateField(null=True, blank=True)
+    # Rupiah moved, always ≥ 0; the sign is the direction of ``difference``.
+    value = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    unit_cost = models.DecimalField(max_digits=18, decimal_places=4, default=0)
+    # The batch a surplus created.
+    batch = models.OneToOneField(InventoryBatch, on_delete=models.SET_NULL, null=True, blank=True,
+                                 related_name='stock_reconciliation')
+    resolution_notes = models.TextField(blank=True, default='')
+    branch = models.ForeignKey('Branch', on_delete=models.PROTECT, null=True, blank=True, related_name='stock_reconciliations')
+    posting_status = models.CharField(max_length=10, choices=POSTING_STATUS_CHOICES, default='unposted')
+    resolved_by = models.ForeignKey(AppUser, null=True, blank=True, on_delete=models.SET_NULL, related_name='stock_reconciliations')
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'Rekonsiliasi #{self.id} – {self.item_id} {self.difference:+}'
+
+    @property
+    def is_shortage(self):
+        return self.difference < 0
+
+    @property
+    def quantity(self):
+        """Units moved, always positive."""
+        return abs(self.difference)
+
+    @property
+    def account_number(self):
+        return self.TREATMENT_ACCOUNTS.get(self.treatment)
 
 
 class StockOutLog(models.Model):
@@ -2432,6 +2554,7 @@ class JournalEntry(models.Model):
     expense          = models.ForeignKey('Expense',         on_delete=models.SET_NULL, null=True, blank=True, related_name='journal_entries')
     stock_out_log    = models.ForeignKey('StockOutLog',     on_delete=models.SET_NULL, null=True, blank=True, related_name='journal_entries')
     sales_return     = models.ForeignKey('SalesReturn',     on_delete=models.SET_NULL, null=True, blank=True, related_name='journal_entries')
+    stock_reconciliation = models.ForeignKey('StockReconciliation', on_delete=models.SET_NULL, null=True, blank=True, related_name='journal_entries')
 
     batch = models.ForeignKey('JournalBatch', on_delete=models.SET_NULL, null=True, blank=True, related_name='entries')
 
@@ -2477,6 +2600,8 @@ class JournalEntry(models.Model):
             return f'Beban #{self.expense_id}'
         if self.stock_out_log_id:
             return f'Koreksi stok #{self.stock_out_log_id}'
+        if self.stock_reconciliation_id:
+            return f'Rekonsiliasi opname #{self.stock_reconciliation_id}'
         if self.transfer_id:
             return f'Transfer #{self.transfer_id}'
         return ''

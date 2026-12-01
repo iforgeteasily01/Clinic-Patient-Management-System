@@ -213,9 +213,14 @@ class TestStockWarnings:
         assert res.json()["count"] == 0
 
     def test_selling_more_than_is_in_stock_warns(self, auth_api, stock, gl_accounts):
+        # The sale guard refuses this at the till now, so the state can only
+        # arise when stock leaves by another door after the sale was accepted
+        # (or from an invoice that predates the guard). The run must still say so.
         on_hand = int(stock["batch"].quantity_remaining)
         _create_invoice(auth_api, stock, gl_accounts, dt=DAY,
-                        quantity=on_hand + 5, grand_total=(on_hand + 5) * 10000)
+                        quantity=on_hand, grand_total=on_hand * 10000)
+        InventoryBatch.objects.filter(pk=stock["batch"].pk).update(
+            quantity_remaining=on_hand - 5)
         _preview(None, DATE_TO)
 
         entry = StagedJournalEntry.objects.get()

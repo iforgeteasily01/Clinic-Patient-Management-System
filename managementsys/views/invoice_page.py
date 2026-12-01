@@ -24,12 +24,14 @@ from ..models import (
 )
 from ..services.branches import filter_by_branch, write_branch
 from ..services.cash_accounts import cash_bank_account_ids
+from ..services.stock_reconciliation import sale_stock_errors
 from ..services.journal_engine import LegSet, _apply_balance, _le, _post_legs, _revenue_legs
 from .crm_page import refresh_crm_profile
 from .inventory_page import (
     FifoSimulation, _fifo_deduct, _fifo_restock,
 )
 from .promotion_page import validate_promotion
+from ..vercel_push import schedule_invoice_push, schedule_invoice_void_push
 
 logger = logging.getLogger(__name__)
 
@@ -647,6 +649,18 @@ class InvoiceCreateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # ── Stock must exist ──────────────────────────────────────────────────
+        # A physical product is sold from a named warehouse that has the units
+        # free — on hand minus sales still awaiting the journal run. Without a
+        # warehouse the sale could never draw stock or post its COGS (8.5k lines
+        # did exactly that before this check). Locks the batch rows, so two tills
+        # selling the last unit serialise here.
+        stock_errors = sale_stock_errors(data['items'], items_by_id,
+                                         warehouse.id if warehouse else None)
+        if stock_errors:
+            return Response({'error': ' '.join(stock_errors), 'stock': stock_errors},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         # ── Create Invoice ────────────────────────────────────────────────────
 
         invoice = Invoice.objects.create(
@@ -887,6 +901,36 @@ class InvoiceDetailView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+        # ── Stock must exist (same rule as create) ────────────────────────────
+        # Only when the lines or the warehouse change; an excluded invoice never
+        # moves stock, so it is not held to it. This invoice's own old lines are
+        # credited back where they draw on the same warehouse: unposted, they sit
+        # in the pending total; posted, the edit restocks them before re-drawing.
+        new_wh_id = (data.get('warehouse_id') or None) if 'warehouse_id' in data else invoice.warehouse_id
+        if (invoice.posting_status != 'excluded'
+                and (replacing_items or new_wh_id != invoice.warehouse_id)):
+            if replacing_items:
+                check_lines, check_items = data['items'], new_items_by_id
+            else:
+                current = list(invoice.items.select_related('item'))
+                check_lines = [{'item_id': it.item_id, 'quantity': it.quantity} for it in current]
+                check_items = {it.item_id: it.item for it in current if it.item_id}
+            # Unposted: its lines are dropped from the pending total by
+            # exclude_invoice_id. Posted: they are not pending, they were drawn —
+            # and the edit gives them back first, so they are credited instead.
+            credit = {}
+            if (invoice.posting_status == 'posted' and invoice.warehouse_id
+                    and invoice.warehouse_id == new_wh_id):
+                for it in invoice.items.all():
+                    if it.item_id and it.quantity > 0:
+                        credit[it.item_id] = credit.get(it.item_id, Decimal('0')) + it.quantity
+            stock_errors = sale_stock_errors(
+                check_lines, check_items, new_wh_id, credit=credit,
+                exclude_invoice_id=invoice.id)
+            if stock_errors:
+                return Response({'error': ' '.join(stock_errors), 'stock': stock_errors},
+                                status=status.HTTP_400_BAD_REQUEST)
+
         # ── Split payment (optional) ──────────────────────────────────────────
         # Resolved up-front so a bad split is a 400 before anything is written,
         # but the rows are only swapped in *after* the reversal below — the
@@ -1112,6 +1156,9 @@ class InvoiceDetailView(APIView):
             if p is not None:
                 refresh_crm_profile(p)
 
+        # Re-send under the same number; the dashboard keeps the newest copy.
+        schedule_invoice_push(invoice.pk)
+
         invoice.refresh_from_db()
         return Response(InvoiceReadSerializer(
             Invoice.objects
@@ -1185,6 +1232,7 @@ class InvoiceDetailView(APIView):
             entity_id=str(pk),
             description=f'Invoice {inv_no} voided — accounting reversed',
         )
+        schedule_invoice_void_push(inv_no, patient.patient_no if patient else None)
 
         return Response(InvoiceReadSerializer(self._get(pk)).data)
 

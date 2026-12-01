@@ -507,7 +507,11 @@ preview staged before the flip is refused at commit by
 ### Auto-Generated IDs
 - `patient_no`: `{initial}{6-digit-counter}` e.g. J000001
 - `medrec_id`: `MR-{patient_no}-{YYYYMMDD}-{N}` e.g. MR-J000001-20260601-1
-- `invoice_number`: `INV-{YYYYMMDD}-{N}` e.g. INV-20260601-3
+- `invoice_number`: `INV-{YYYYMMDD}-{N}` e.g. INV-20260601-3. `N` is the day's **highest**
+  suffix + 1 (not a count — a count reissues a number after any gap), and `Invoice.save`
+  retries with the next number, each attempt in its own savepoint, when the insert hits
+  the unique constraint on `invoice_number` (concurrent creates). Any other
+  `IntegrityError` still raises. Covered by `tests/test_invoice_numbering.py`.
 - `ticket_no`: `TKT-{YYYYMMDD}-{NNNN}`
 
 ### Treatment ↔ InventoryItem Mirror
@@ -686,10 +690,27 @@ Covered by `tests/test_medrec_history.py`.
 Used by: assessment codes, inventory items, SOAP templates.
 
 ### Vercel Dashboard Push
-Three signals fire HTTP POSTs to the Vercel dashboard on:
-- `ActivePatient` created → `checkin` event
-- `TreatmentSession` created → `in_treatment` event
-- `Invoice` created → `invoice_completed` event
+`vercel_push.py` POSTs events to `cpms-dashboard-api`, which feeds the web
+dashboard and the Medya mobile app's Dashboard/Transactions screens:
+- `ActivePatient` created → `checkin`
+- `TreatmentSession` created → `in_treatment`
+- `Invoice` created **or edited** → `invoice_completed` (same `invoice_number`; the dashboard keeps the newest)
+- `Invoice` voided → `invoice_voided` (the dashboard drops the sale)
+
+Config is `CPMS_VERCEL_URL` + `CPMS_INGEST_SECRET` — the same pair tickets and the
+reservation poller use. (`VERCEL_INGEST_SECRET` is still read as a fallback; until
+2026-12-01 it was the *only* name read, so a `.env` with just the documented key
+pushed nothing.) Check the link with `manage.py test_vercel_push [--send]`.
+
+**Invoice events are built on commit, from the committed rows.** Every create path
+inserts the `Invoice` and only then `bulk_create`s its lines and split tenders, so
+the signal calls `schedule_invoice_push` (`transaction.on_commit`). A create path
+must therefore insert its lines **inside the same atomic block** — outside one,
+`on_commit` fires immediately and the lines are missing (`_create_visit_invoice`
+is atomic for this reason). The payload carries `items` and `payments` (one entry
+per tender). `IPOS-*` imports and invoices older than `DASHBOARD_RETENTION_DAYS`
+(40, equal to the dashboard's retention) are not pushed. A push never fails a
+request. Covered by `tests/test_vercel_push.py`.
 
 ---
 

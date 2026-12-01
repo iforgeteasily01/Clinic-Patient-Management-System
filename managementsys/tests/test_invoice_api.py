@@ -127,21 +127,14 @@ class TestInvoiceCreate:
         assert res.status_code == 400
         assert Invoice.objects.count() == 0
 
-    def test_oversell_does_not_drive_stock_negative(self, auth_api, stock, gl_accounts):
-        """EDGE CASE: selling more than is in stock.
-
-        Documents current behaviour: the sale is accepted and, once the
-        journal run posts it, the batch floors at 0 (never negative). If the
-        business rule should instead BLOCK the sale, this test pins the gap so
-        the change is deliberate.
-        """
+    def test_oversell_is_refused(self, auth_api, stock, gl_accounts):
+        """Selling more than is in stock is blocked (it used to be accepted and
+        the batch floored at 0, so the excess was sold with no cost posted)."""
         payload = _payload(stock, gl_accounts, quantity=150, price=10000, grand_total=1500000)
 
         res = auth_api.post(reverse("invoice-create"), payload, format="json")
-        assert res.status_code in (200, 201), res.content
-
-        _run_journal(auth_api)
-
+        assert res.status_code == 400, res.content
+        assert "Stok tidak cukup" in res.json()["error"]
+        assert Invoice.objects.count() == 0
         batch = InventoryBatch.objects.get(pk=stock["batch"].pk)
-        assert batch.quantity_remaining >= Decimal("0")
-        assert batch.quantity_remaining == Decimal("0.0000")
+        assert batch.quantity_remaining == Decimal("100")
