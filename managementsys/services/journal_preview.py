@@ -861,6 +861,17 @@ class VoidedDocumentError(SkipDocument):
     reason = 'Dokumen dibatalkan setelah pratinjau.'
 
 
+class ExcludedDocumentError(SkipDocument):
+    """The invoice was set to ``posting_status='excluded'`` after the preview.
+
+    The fingerprint does not read ``posting_status``, so ``check_freshness``
+    cannot see this. ``exclude_ipos_invoices`` flips thousands of invoices in
+    one statement, and any already staged in a draft would otherwise be
+    journalled on commit — which is precisely what excluding them prevents.
+    """
+    reason = 'Faktur dikecualikan dari jurnal setelah pratinjau.'
+
+
 def _commit_entry(staged_entry, entry_number, journal_batch, actor):
     """Post one staged entry for real. Returns any variance notes.
 
@@ -889,6 +900,8 @@ def _commit_entry(staged_entry, entry_number, journal_batch, actor):
     # loud and resumable rather than silent.
     if getattr(obj, 'is_voided', False):
         raise VoidedDocumentError(staged_entry.source_label)
+    if obj.posting_status == 'excluded':
+        raise ExcludedDocumentError(staged_entry.source_label)
 
     # Rebuild rather than replay — see the module docstring. The fingerprint
     # check already proved the source is unchanged, so for deterministic

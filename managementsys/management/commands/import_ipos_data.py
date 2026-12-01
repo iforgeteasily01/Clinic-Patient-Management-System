@@ -11,6 +11,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import connections, transaction
 
 from managementsys.models import (
+    EXCLUDED,
     ChartOfAccounts,
     InventoryBatch,
     InventoryItem,
@@ -379,6 +380,10 @@ class Command(BaseCommand):
                         cashier=None,
                         warehouse=warehouse,
                         notes=(keterangan or '').strip()[:500],
+                        # iPos history is kept out of the GL by policy — see
+                        # exclude_ipos_invoices. Born 'unposted', the next
+                        # sweep would journal it and draw CPMS stock for it.
+                        posting_status=EXCLUDED,
                     )
                     inv.save()
                     existing_inv_nos.add(inv_no)

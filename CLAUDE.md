@@ -493,6 +493,17 @@ by manual journal. `mark-paid` with `exclude_from_journal: true` records the sal
 The value exists on `Invoice` only (`INVOICE_POSTING_STATUS_CHOICES`, migration
 0119, a SQL no-op). The shared `POSTING_STATUS_CHOICES` is unchanged.
 
+**iPos history uses the same state.** `IPOS-*` invoices were kept out of the GL
+by policy only — they sat `'unposted'`, so the sweep (which never checks the
+prefix) would journal them and draw CPMS stock, and the admin dashboard counted
+~25k as *Faktur Tertunda*. `manage.py exclude_ipos_invoices [--apply]` flips the
+unposted ones with no ledger rows to `'excluded'` (posted or inconsistent ones
+are listed, never touched); `import_ipos_data` now creates them excluded. The
+sales report labels them *Impor iPos* rather than *Dicatat manual*. A draft
+preview staged before the flip is refused at commit by
+`journal_preview.ExcludedDocumentError` — the freshness fingerprint does not read
+`posting_status`. Covered by `tests/test_exclude_ipos_invoices.py`.
+
 ### Auto-Generated IDs
 - `patient_no`: `{initial}{6-digit-counter}` e.g. J000001
 - `medrec_id`: `MR-{patient_no}-{YYYYMMDD}-{N}` e.g. MR-J000001-20260601-1

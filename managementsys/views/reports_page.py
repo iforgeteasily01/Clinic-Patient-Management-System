@@ -44,6 +44,7 @@ from ..models import (
     StockOutLog,
 )
 from ..services import sales_report
+from ..accounting_checks import IMPORTED_INVOICE_PREFIX
 from ..services.branches import filter_by_branch
 
 _JAKARTA = ZoneInfo('Asia/Jakarta')
@@ -275,6 +276,16 @@ _POSTING_LABELS = {
 }
 
 
+def _posting_label(row):
+    """'excluded' means two different things: a sale booked by hand (mark-paid)
+    or imported iPos history (exclude_ipos_invoices). Say which."""
+    status = row['posting_status']
+    if status == 'excluded' and (row['invoice_number'] or '').startswith(
+            f'{IMPORTED_INVOICE_PREFIX}-'):
+        return 'Impor iPos'
+    return _POSTING_LABELS.get(status, status)
+
+
 class SalesInvoiceListView(APIView):
     """
     GET /api/reports/sales/invoices/?start=&end=&q=&page=&page_size=
@@ -325,7 +336,7 @@ class SalesInvoiceListView(APIView):
                     'discount': str(r['discount']),
                     'tax': str(r['tax']),
                     'grand_total': str(r['grand_total']),
-                    'posting_label': _POSTING_LABELS.get(r['posting_status'], r['posting_status']),
+                    'posting_label': _posting_label(r),
                 }
                 for r in rows
             ],
@@ -441,7 +452,7 @@ class SalesReportExportView(APIView):
             [r['invoice_number'], r['date'].strftime('%d/%m/%Y'), r['time'],
              r['patient_no'], r['patient_name'], r['cashier'], r['payment'],
              _num(r['discount']), _num(r['tax']), _num(r['grand_total']),
-             _POSTING_LABELS.get(r['posting_status'], r['posting_status'])]
+             _posting_label(r)]
             for r in sales_report.invoice_rows(invoices.order_by('datetime', 'id'))
         ]
         first = row
