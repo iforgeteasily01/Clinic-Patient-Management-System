@@ -217,6 +217,15 @@ def build_invoice_legs(invoice, line_items, items_by_id, *, deduct=True, sim=Non
                     cogs_pair(cogs_amount,
                               f'Invoice {inv_no} – FIFO deduction: {item.name}',
                               f'Invoice {inv_no} – COGS: {item.name}')
+        elif not item.is_service and line['quantity'] > 0:
+            # No warehouse means no batch to draw from: the stock never moves
+            # and no cost is posted. Silently skipping this is how months of
+            # POS sales (before the sale guard required a warehouse) left the
+            # batches untouched with nobody told.
+            legset.warnings.append(
+                f'Tanpa gudang: {item.name} terjual {_qty(line["quantity"])}, '
+                'stok tidak dipotong dan HPP tidak dijurnal.'
+            )
 
         # Service lines post no cost. A treatment used to consume a fixed
         # bill-of-materials (TreatmentMaterial) and book the FIFO result as

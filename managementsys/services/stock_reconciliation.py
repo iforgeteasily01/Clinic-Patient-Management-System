@@ -88,6 +88,22 @@ def open_differences(*, item_ids=None, warehouse_id=None, exclude_case_id=None):
     return {k: tuple(v) for k, v in out.items()}
 
 
+def committed_quantities(*, item_ids=None, warehouse_id=None):
+    """``{(item_id, warehouse_id): (pending_sales, open_shortage)}`` — what is
+    still in the batches but already spoken for. ``on_hand`` minus both is
+    ``free_quantity``; this is the bulk form the stock pages read, so the
+    quantity they show is the one the sale guard enforces.
+    """
+    out = defaultdict(lambda: [ZERO, ZERO])
+    for key, qty in pending_sale_quantities(item_ids=item_ids,
+                                            warehouse_id=warehouse_id).items():
+        out[key][0] += qty
+    for key, (short, _surplus) in open_differences(item_ids=item_ids,
+                                                  warehouse_id=warehouse_id).items():
+        out[key][1] += short
+    return {k: tuple(v) for k, v in out.items()}
+
+
 def _on_hand(item_id, warehouse_id, *, lock):
     """Batch quantity on hand. ``lock`` takes the batch rows FOR UPDATE so two
     sales of the last unit serialise here instead of both passing the check."""

@@ -233,6 +233,18 @@ class TestStockWarnings:
         entry = _staged_invoice(auth_api, stock, gl_accounts)
         assert any(w.startswith("HPP nol") for w in entry.warnings)
 
+    def test_product_sold_without_a_warehouse_warns(self, auth_api, stock, gl_accounts):
+        # The guard requires a warehouse now; months of POS invoices from before
+        # it have none, and the run used to skip their stock without a word.
+        invoice = _create_invoice(auth_api, stock, gl_accounts, dt=DAY)
+        type(invoice).objects.filter(pk=invoice.pk).update(warehouse=None)
+        _preview(None, DATE_TO)
+
+        entry = StagedJournalEntry.objects.get()
+        no_wh = [w for w in entry.warnings if w.startswith("Tanpa gudang")]
+        assert len(no_wh) == 1
+        assert "stok tidak dipotong" in no_wh[0]
+
 
 @pytest.mark.django_db
 class TestOriginOnOtherUserPaths:

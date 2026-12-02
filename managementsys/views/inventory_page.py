@@ -27,6 +27,18 @@ from ..models import (
     PencacahanRecord, StockOutLog, Warehouse,
 )
 from ..services.branches import filter_by_branch, write_branch
+from ..services.stock_reconciliation import committed_quantities
+
+ZERO = Decimal('0')
+
+
+def _committed_by_item(item_ids=None):
+    """``{item_id: (pending_sales, open_shortage)}`` summed across warehouses."""
+    out = {}
+    for (item_id, _wh), (pending, short) in committed_quantities(item_ids=item_ids).items():
+        p, s = out.get(item_id, (ZERO, ZERO))
+        out[item_id] = (p + pending, s + short)
+    return out
 
 
 def _actor(request):
@@ -50,7 +62,13 @@ class InventoryItemListCreateView(APIView):
             qs = qs.filter(
                 models.Q(code__icontains=search) | models.Q(name__icontains=search)
             )
-        return Response(InventoryItemSerializer(qs, many=True).data)
+        # A sale leaves the batches only when the journal run posts it, so
+        # total_stock alone still counts units already sold. The serializer
+        # adds what is sold-but-unposted and what is actually available.
+        committed = _committed_by_item(None if not search else list(qs.values_list('id', flat=True)))
+        return Response(InventoryItemSerializer(
+            qs, many=True, context={'committed': committed},
+        ).data)
 
     def post(self, request):
         serializer = InventoryItemSerializer(data=request.data)
@@ -260,8 +278,14 @@ class StockLevelView(APIView):
             )
             .order_by('item__name', 'warehouse__name')
         )
-        result = [
-            {
+        # Units sold but not yet journalled are still in the batches; show them
+        # and what is left, which is exactly what the sale guard lets a sale take.
+        committed = committed_quantities()
+        result = []
+        for r in qs:
+            on_hand = r['total_quantity'] or ZERO
+            pending, short = committed.get((r['item_id'], r['warehouse_id']), (ZERO, ZERO))
+            result.append({
                 'item_id': r['item_id'],
                 'item_code': r['item__code'],
                 'item_name': r['item__name'],
@@ -276,11 +300,12 @@ class StockLevelView(APIView):
                 'warehouse_id': r['warehouse_id'],
                 'warehouse_code': r['warehouse__code'],
                 'warehouse_name': r['warehouse__name'],
-                'total_quantity': r['total_quantity'] or 0,
+                'total_quantity': on_hand,
+                'pending_sale_quantity': pending,
+                'open_shortage_quantity': short,
+                'available_quantity': on_hand - pending - short,
                 'stock_value': str(r['stock_value'] or Decimal('0')),
-            }
-            for r in qs
-        ]
+            })
         return Response(result)
 
 
@@ -325,13 +350,17 @@ class InventoryDashboardView(APIView):
             .values('id', 'code', 'name', 'unit_small', 'min_stock')
         )
         valuation = stock_valuation_by_item([i['id'] for i in items])
+        committed = _committed_by_item()
 
         rows = []
         counts = {'below': 0, 'approaching': 0, 'ok': 0}
         total_value = Decimal('0')
         for i in items:
             v = valuation.get(i['id'], {})
-            qty = Decimal(v.get('qty_on_hand') or 0)
+            pending, short = committed.get(i['id'], (ZERO, ZERO))
+            # Judged on what is really left: units sold but not yet journalled
+            # are still in the batches and would hide a shortage for weeks.
+            qty = Decimal(v.get('qty_on_hand') or 0) - pending - short
             min_stock = Decimal(i['min_stock'] or 0)
             state = _stock_status(qty, min_stock)
             counts[state] += 1
@@ -343,6 +372,7 @@ class InventoryDashboardView(APIView):
                     'item_name': i['name'],
                     'unit_small': i['unit_small'],
                     'quantity': str(qty),
+                    'pending_sale_quantity': str(pending),
                     'min_stock': str(min_stock),
                     # How far under (negative) or over the minimum, so the page
                     # can rank "3 short" above "1 short" without re-deriving it.

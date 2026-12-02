@@ -440,6 +440,12 @@ class BillingPatientSerializer(serializers.ModelSerializer):
 
 class InventoryItemSerializer(serializers.ModelSerializer):
     total_stock = serializers.IntegerField(read_only=True, default=0)
+    # Sold but not yet journalled (still in the batches), and what is left once
+    # those and open opname shortages are taken off. Filled from
+    # context['committed'] = {item_id: (pending, shortage)}; without it (a
+    # single-item response) nothing is committed and available = total_stock.
+    pending_sale_qty = serializers.SerializerMethodField()
+    available_stock = serializers.SerializerMethodField()
     created_by_name = serializers.SerializerMethodField()
     item_category_id = serializers.PrimaryKeyRelatedField(
         source='item_category',
@@ -459,11 +465,22 @@ class InventoryItemSerializer(serializers.ModelSerializer):
             'category', 'item_category_id', 'item_category_name', 'legal_code',
             'is_active', 'is_service', 'min_stock',
             'created_by_name', 'created_at', 'updated_at', 'total_stock',
+            'pending_sale_qty', 'available_stock',
         ]
         read_only_fields = [
             'id', 'created_at', 'updated_at', 'created_by_name',
             'total_stock', 'is_service', 'item_category_name',
         ]
+
+    def _committed(self, obj):
+        return self.context.get('committed', {}).get(obj.id, (Decimal('0'), Decimal('0')))
+
+    def get_pending_sale_qty(self, obj):
+        return float(self._committed(obj)[0])
+
+    def get_available_stock(self, obj):
+        pending, short = self._committed(obj)
+        return float(Decimal(getattr(obj, 'total_stock', 0) or 0) - pending - short)
 
     def get_created_by_name(self, obj):
         return obj.created_by.display_name if obj.created_by_id else None
