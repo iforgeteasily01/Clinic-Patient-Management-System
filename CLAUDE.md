@@ -505,6 +505,23 @@ preview staged before the flip is refused at commit by
 `journal_preview.ExcludedDocumentError` — the freshness fingerprint does not read
 `posting_status`. Covered by `tests/test_exclude_ipos_invoices.py`.
 
+### POS invoice lines on the wrong item (migration 0124)
+Until Medya-Cashier 1.0.29.0 the POS sent a line's local SQLite rowid as `item_id`, so
+from about 2026-10-17 roughly half of all POS lines were booked against **another item**:
+same price, quantity and total, wrong item (PEELING id 19 arrived as 18 = PEEL WHIT GK).
+`0124_fix_pos_invoice_item_ids` re-points 1,249 lines on 490 invoices, read from
+`managementsys/data_fixes/pos_item_ids_20261202.json`. That file was built by pairing the
+cashier export `Invoices_20261202_171324.xlsx` (20 Nov 14:59 – 2 Dec 17:10) with the
+server's invoices, line by line. A row applies only while the line still carries the wrong
+item and its invoice is not `posted`, so a rerun or an already-edited invoice is a no-op.
+Each repaired invoice gets an `AuditLog` row (`metadata.repair = 'pos_item_id_repair_20261202'`),
+and reversing the migration undoes exactly those lines. Lines corrected to a package
+catalog item (PKG-FLEK(M), rung up at Rp 75k against a Rp 1.5M package) get **no**
+`PatientPackage`.
+**Not covered:** invoices from ~17 Oct to 20 Nov 14:59 need a cashier export of that range.
+A server id alone cannot be inverted, because a line picked from the POS's online search
+was sent with the correct id. Covered by `tests/test_pos_item_id_repair.py`.
+
 ### Auto-Generated IDs
 - `patient_no`: `{initial}{6-digit-counter}` e.g. J000001
 - `medrec_id`: `MR-{patient_no}-{YYYYMMDD}-{N}` e.g. MR-J000001-20260601-1
