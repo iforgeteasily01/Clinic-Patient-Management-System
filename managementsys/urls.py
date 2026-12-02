@@ -7,6 +7,7 @@ urlpatterns = [
     path('api/admin/activity-log/meta/', views.ActivityLogMetaView.as_view(), name='admin-activity-log-meta'),
     path('api/system/health/',           views.SystemHealthView.as_view(),    name='system-health'),
     path('api/system/status/',           views.SystemStatusView.as_view(),    name='system-status'),
+    path('api/admin/vercel-sync/',       views.VercelSyncView.as_view(),      name='admin-vercel-sync'),
 
     # Auth
     path('api/auth/users/', views.UserListView.as_view(), name='auth-users'),

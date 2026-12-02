@@ -49,9 +49,15 @@ def ingest_secret() -> str:
     )
 
 
-def send(payload: dict, timeout: float = 8):
-    """POST one event synchronously. Returns (ok, detail)."""
-    url, secret = ingest_url(), ingest_secret()
+def sync_url() -> str:
+    """The day re-send endpoint, next to /api/ingest."""
+    url = ingest_url()
+    return url.rsplit('/', 1)[0] + '/sync' if url else ''
+
+
+def _post_json(url: str, payload: dict, timeout: float):
+    """POST JSON with the ingest secret. Returns (ok, body_text)."""
+    secret = ingest_secret()
     if not secret:
         return False, 'CPMS_INGEST_SECRET is not set'
     if not url:
@@ -59,7 +65,7 @@ def send(payload: dict, timeout: float = 8):
 
     req = urllib.request.Request(
         url,
-        data=json.dumps(payload).encode('utf-8'),
+        data=json.dumps(payload, default=str).encode('utf-8'),
         headers={'Content-Type': 'application/json', 'x-cpms-secret': secret},
         method='POST',
     )
@@ -68,9 +74,30 @@ def send(payload: dict, timeout: float = 8):
             body = resp.read().decode('utf-8', errors='replace')
             if resp.status != 200:
                 return False, f'HTTP {resp.status}: {body[:200]}'
-            return True, body[:200]
+            return True, body
     except Exception as exc:  # urllib raises HTTPError for 4xx/5xx too
         return False, str(exc)
+
+
+def send(payload: dict, timeout: float = 8):
+    """POST one event synchronously. Returns (ok, detail)."""
+    ok, body = _post_json(ingest_url(), payload, timeout)
+    return ok, body[:200]
+
+
+def send_day(day: str, events: list[dict], timeout: float = 20):
+    """POST a chunk of one day's events to /api/sync.
+
+    Returns (ok, parsed response or error text). An empty ``events`` list
+    only reads back what the dashboard holds for that day.
+    """
+    ok, body = _post_json(sync_url(), {'day': day, 'events': events}, timeout)
+    if not ok:
+        return False, body[:300]
+    try:
+        return True, json.loads(body)
+    except ValueError:
+        return False, f'Unreadable response: {body[:200]}'
 
 
 def _post(payload: dict):
@@ -93,6 +120,67 @@ def push(event_type: str, patient_name: str | None, patient_no: str | None,
         'payload':      payload,
     }
     threading.Thread(target=_post, args=(data,), daemon=True).start()
+
+
+def wire_event(event: dict) -> dict:
+    """An event built below, in the shape /api/ingest and /api/sync take."""
+    return {
+        'event_type':   event['event_type'],
+        'timestamp':    (event['timestamp'] or datetime.now(dt_timezone.utc)).isoformat(),
+        'patient_name': event['patient_name'],
+        'patient_no':   event['patient_no'],
+        'payload':      event['payload'],
+    }
+
+
+def push_event(event: dict | None):
+    if event is not None:
+        push(event['event_type'], event['patient_name'], event['patient_no'],
+             event['payload'], timestamp=event['timestamp'])
+
+
+# ── Visits ───────────────────────────────────────────────────────────────────
+#
+# Every event carries payload.source_key, the dashboard's upsert key, so the
+# same record pushed live and again by a re-sync is counted once.
+
+def checkin_event(active_patient) -> dict:
+    if active_patient.patient_no_id and active_patient.patient_no:
+        patient_name = active_patient.patient_no.name
+        patient_no = active_patient.patient_no.patient_no
+    else:
+        patient_name = active_patient.guest_name or 'Guest'
+        patient_no = None
+    return {
+        'event_type':   'checkin',
+        'patient_name': patient_name,
+        'patient_no':   patient_no,
+        'timestamp':    active_patient.visit_time,
+        'payload':      {'source_key': f'ap:{active_patient.pk}'},
+    }
+
+
+def treatment_event(session) -> dict:
+    if session.patient_no_id and session.patient_no:
+        patient_name = session.patient_no.name
+        patient_no = session.patient_no.patient_no
+    elif session.active_patient_id and session.active_patient:
+        ap = session.active_patient
+        patient_name = (
+            ap.patient_no.name if ap.patient_no_id and ap.patient_no
+            else ap.guest_name or 'Guest'
+        )
+        patient_no = ap.patient_no.patient_no if ap.patient_no_id and ap.patient_no else None
+    else:
+        patient_name = 'Guest'
+        patient_no = None
+    return {
+        'event_type':   'in_treatment',
+        'patient_name': patient_name,
+        'patient_no':   patient_no,
+        'timestamp':    session.session_time,
+        'payload':      {'source_key': f'ts:{session.pk}'},
+    }
 
 
 # ── Invoices ─────────────────────────────────────────────────────────────────
@@ -153,10 +241,12 @@ def build_invoice_event(invoice) -> dict | None:
         })
 
     return {
+        'event_type':   'invoice_completed',
         'patient_name': patient_name,
         'patient_no':   patient_no,
         'timestamp':    when,
         'payload': {
+            'source_key':          f'inv:{invoice.invoice_number}',
             'invoice_number':      invoice.invoice_number,
             'grand_total':         str(invoice.grand_total),
             'payment_method_name': primary_name,
@@ -180,11 +270,7 @@ def push_invoice(invoice_pk: int):
     )
     if invoice is None:
         return
-    event = build_invoice_event(invoice)
-    if event is None:
-        return
-    push('invoice_completed', event['patient_name'], event['patient_no'],
-         event['payload'], timestamp=event['timestamp'])
+    push_event(build_invoice_event(invoice))
 
 
 def schedule_invoice_push(invoice_pk: int):
@@ -198,12 +284,25 @@ def schedule_invoice_push(invoice_pk: int):
     transaction.on_commit(lambda: _safe(push_invoice, invoice_pk))
 
 
+def void_event(invoice_number: str, patient_no: str | None = None,
+               voided_at: datetime | None = None) -> dict | None:
+    if _is_imported(invoice_number):
+        return None
+    return {
+        'event_type':   'invoice_voided',
+        'patient_name': None,
+        'patient_no':   patient_no,
+        'timestamp':    voided_at,
+        'payload':      {'source_key': f'void:{invoice_number}', 'invoice_number': invoice_number},
+    }
+
+
 def schedule_invoice_void_push(invoice_number: str, patient_no: str | None = None):
-    if not ingest_secret() or _is_imported(invoice_number):
+    if not ingest_secret():
         return
-    transaction.on_commit(lambda: push(
-        'invoice_voided', None, patient_no, {'invoice_number': invoice_number},
-    ))
+    event = void_event(invoice_number, patient_no)
+    if event is not None:
+        transaction.on_commit(lambda: push_event(event))
 
 
 def _safe(fn, *args):

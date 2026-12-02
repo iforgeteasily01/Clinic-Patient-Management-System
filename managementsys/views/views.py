@@ -28,6 +28,7 @@ from .auth_views import UserListView, LoginView, LogoutView, ProfileUpdateView, 
 from .activity_log_page import ActivityLogView, ActivityLogMetaView
 from .patient_renumber_page import PatientRenumberView
 from .system_status_page import SystemHealthView, SystemStatusView
+from .vercel_sync_page import VercelSyncView
 from ..services.branches import filter_by_branch, write_branch
 from .branch_page import (
     BranchListView, BranchListCreateAdminView, BranchDetailAdminView,

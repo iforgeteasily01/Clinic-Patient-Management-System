@@ -99,7 +99,10 @@ class TestInvoicePush:
             res = auth_api.delete(reverse("invoice-detail", args=[invoice.pk]))
         assert res.status_code == 200, res.content
         assert [e["event_type"] for e in pushed] == ["invoice_completed", "invoice_voided"]
-        assert pushed[-1]["payload"] == {"invoice_number": invoice.invoice_number}
+        assert pushed[-1]["payload"] == {
+            "source_key": f"void:{invoice.invoice_number}",
+            "invoice_number": invoice.invoice_number,
+        }
 
     def test_billing_checkout_carries_its_lines(self, gl_accounts, pushed,
                                                 django_capture_on_commit_callbacks):
@@ -110,7 +113,7 @@ class TestInvoicePush:
                 payment_method=gl_accounts["cash_method"],
                 payment_account=gl_accounts["cash"],
             )
-        [event] = pushed
+        [event] = [e for e in pushed if e["event_type"] == "invoice_completed"]
         assert [i["name"] for i in event["payload"]["items"]] == ["Facial"]
 
 

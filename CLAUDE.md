@@ -784,6 +784,18 @@ per tender). `IPOS-*` imports and invoices older than `DASHBOARD_RETENTION_DAYS`
 (40, equal to the dashboard's retention) are not pushed. A push never fails a
 request. Covered by `tests/test_vercel_push.py`.
 
+**Every event carries `payload.source_key`** — `ap:<ActivePatient id>`, `ts:<TreatmentSession
+id>`, `inv:<number>`, `void:<number>` — and the dashboard replaces an event with the same type
+and key (`cpms-dashboard-api/lib/events.js`). That is what makes re-sending a day safe.
+
+**Re-sending a day:** `/settings/vercel-sync` (superuser) → `GET/POST /api/admin/vercel-sync/`
+(`{date}`, default today in Jakarta, at most 40 days back), driven by
+`services/vercel_sync.py`. It rebuilds the day's invoices, voids (dated that day, or of a sale
+dated that day) and treatment starts, sends them in chunks of 25 to `/api/sync`, and shows the
+clinic's figures beside the dashboard's. **Check-ins of closed visits cannot be rebuilt** —
+`ActivePatient` is deleted on close — so only open visits are re-sent; the page says so.
+Every POST writes an `AuditLog` row (`action='SYNC'`). Covered by `tests/test_vercel_sync.py`.
+
 ---
 
 ## Online Reservations
