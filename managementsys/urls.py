@@ -179,6 +179,7 @@ urlpatterns = [
     path('api/inventory/stock-out/batches/', views.StockOutBatchListView.as_view(), name='inventory-stock-out-batches'),
     path('api/inventory/stock-out/reasons/', views.StockOutReasonsView.as_view(), name='inventory-stock-out-reasons'),
     path('api/inventory/sync/items/', views.ItemSyncView.as_view(), name='inventory-sync-items'),
+    path('api/pos/items/', views.PosItemLookupView.as_view(), name='pos-item-lookup'),
     path('api/inventory/production/recipes/', views.RecipeListCreateView.as_view(), name='production-recipes'),
     path('api/inventory/production/recipes/export/', views.RecipeExportView.as_view(), name='production-recipes-export'),
     path('api/inventory/production/recipes/template/', views.RecipeTemplateView.as_view(), name='production-recipes-template'),

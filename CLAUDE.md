@@ -505,7 +505,7 @@ preview staged before the flip is refused at commit by
 `journal_preview.ExcludedDocumentError` — the freshness fingerprint does not read
 `posting_status`. Covered by `tests/test_exclude_ipos_invoices.py`.
 
-### POS invoice lines on the wrong item (migrations 0124/0125)
+### POS invoice lines on the wrong item (migrations 0124–0127)
 Until Medya-Cashier 1.0.29.0 the POS sent a line's local SQLite rowid as `item_id` for items
 picked from its **local** list, so the server booked some POS lines (from about
 2026-10-17) against **another item**: same price, quantity and total, wrong item. Lines
@@ -523,8 +523,58 @@ a price check shows (Cefixime Rp 5,600 became Collagen Volume Rp 3,500,000). 012
 **no-op**. `0125_undo_pos_item_id_repair` restores every line it changed, read from 0124's
 own `AuditLog` rows (`metadata.repair = 'pos_item_id_repair_20261202'`, kept as evidence).
 It only touches lines that still carry 0124's item on unposted invoices, and writes
-`..._undo` audit rows. On a database that never ran 0124 it does nothing. The real repair is
-still open. Covered by `tests/test_pos_item_id_repair.py`.
+`..._undo` audit rows. On a database that never ran 0124 it does nothing. Covered by
+`tests/test_pos_item_id_repair.py`.
+
+The real repair comes from the cashier's database export
+(`cashier-db_LAPTOP-KJC23VS1_20261202_192617.zip`, cashier 1.0.32.0 → *Export Database*):
+**0126** fixes 2026-12-02 (21 lines) and **0127** fixes everything before it (1,896 lines on
+1,075 invoices, 2026-10-17 → 12-01). Both pair lines by the cashier's `invoices.server_id` and
+then by position. A line is repaired only when the server line carries exactly the cashier's
+local rowid, which is the bug's signature. The correct item is the stored `item_code`,
+resolved against the server's `InventoryItem.code`, never the cashier's stale `api_id`. 0127's
+rows are in `data_fixes/pos_item_ids_cashierdb_before_20261202.json`. Both re-check every row
+(the line still wrong, the invoice unposted, the code still resolving to the same item), write
+one tagged `AuditLog` per invoice, and reverse cleanly. Tests:
+`tests/test_pos_item_id_repair_0127.py`.
+
+Still open (not the rowid bug, deliberately left out of 0127):
+- 49 *treatment* lines whose server item differs from the POS code (Botox/BOTOX,
+  Skinbooster variants, …);
+- one posted invoice, INV/05102026/016;
+- 4 `Isotret` lines whose code no longer exists on the server.
+
+### POS item repair from the cashier database (0126 / 0127)
+0124 was built from a cashier *Excel export* whose item column was itself wrong for
+online-picked lines, so it was withdrawn and undone (0125). The real repair reads the
+cashier's `cashier.db` (Medya-Cashier *Export Database*): each sent cashier invoice carries
+the server `Invoice.id` (`invoices.server_id`); lines pair by position, checked on qty and
+price; the truth is the cashier's stored `invoice_items.item_code`, resolved against
+**prod** `InventoryItem.code` (exact, then unique case-insensitive) — never the cashier's
+`items.api_id` (that till last synced items on 2026-10-16).
+
+- `0126_fix_pos_item_ids_from_cashierdb_20261202` — **2026-12-02 only**: 21 of 77 item
+  lines on 11 invoices (all 30 paired, 0 mismatches). Rows embedded in the migration.
+- `0127_…_before_20261202` — earlier dates, local-pick lines (built by another session on
+  0126's shape; data in `data_fixes/`).
+
+Both apply a row only while the line still carries the wrong item, its invoice is not
+posted, and the code still resolves to the recorded item; one `AuditLog` per invoice
+(`metadata.repair` = the migration's tag, `lines` = `[{line_id, from_item_id, to_item_id,
+from_code, to_code}]`); reversing restores from those rows. Dry-run on a restored copy of
+the 2026-12-02 19:14 prod dump: 21 repaired, rerun no-op, reverse + re-apply clean, and an
+independent re-pair found 77/77 lines matching. Covered by
+`tests/test_pos_item_id_repair_0126.py` (guards via synthetic rows).
+
+### Till item lookup (`GET /api/pos/items/`)
+`views/pos_items_page.py`. `?warehouse_id=&code=` (exact, case-insensitive) | `&search=`
+(code/name, ≤50, exact code first) | neither (whole active catalogue). Active items only.
+Each row: catalogue fields + `available_quantity` (null for a service) + `sellable`
+(a service always; a physical item only with a warehouse and free quantity > 0).
+The quantity is `free_quantities()` — the bulk form of `stock_reconciliation.free_quantity`,
+the sale guard's own figure — so "sellable" here and "accepted" at invoice create cannot
+disagree (`tests/test_pos_item_lookup.py` takes an item to exactly 0 and checks both).
+Used by the Medya-Cashier till and the web `/pos`. Unknown or inactive warehouse → 400.
 
 ### Auto-Generated IDs
 - `patient_no`: `{initial}{6-digit-counter}` e.g. J000001
