@@ -578,7 +578,8 @@ class InvoiceCreateView(APIView):
         warehouse = None
         if data.get('warehouse_id'):
             try:
-                warehouse = Warehouse.objects.get(id=data['warehouse_id'])
+                # A merged warehouse (Farmasi → Utama) sells from its target.
+                warehouse = Warehouse.objects.get(id=data['warehouse_id']).resolve()
             except Warehouse.DoesNotExist:
                 return Response(
                     {'warehouse_id': 'Warehouse not found.'},
@@ -915,7 +916,7 @@ class InvoiceDetailView(APIView):
         # moves stock, so it is not held to it. This invoice's own old lines are
         # credited back where they draw on the same warehouse: unposted, they sit
         # in the pending total; posted, the edit restocks them before re-drawing.
-        new_wh_id = (data.get('warehouse_id') or None) if 'warehouse_id' in data else invoice.warehouse_id
+        new_wh_id = (Warehouse.resolve_id(data.get('warehouse_id')) or None) if 'warehouse_id' in data else invoice.warehouse_id
         if (invoice.posting_status != 'excluded'
                 and (replacing_items or new_wh_id != invoice.warehouse_id)):
             if replacing_items:
@@ -1046,7 +1047,7 @@ class InvoiceDetailView(APIView):
         if 'warehouse_id' in data:
             if data['warehouse_id']:
                 try:
-                    invoice.warehouse = Warehouse.objects.get(id=data['warehouse_id'])
+                    invoice.warehouse = Warehouse.objects.get(id=data['warehouse_id']).resolve()
                 except Warehouse.DoesNotExist:
                     return Response({'warehouse_id': 'Warehouse not found.'}, status=status.HTTP_400_BAD_REQUEST)
             else:

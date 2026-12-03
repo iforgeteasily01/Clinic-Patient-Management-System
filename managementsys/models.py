@@ -454,12 +454,37 @@ class Warehouse(models.Model):
     name = models.CharField(max_length=100)
     branch = models.ForeignKey('Branch', on_delete=models.PROTECT, null=True, blank=True, related_name='warehouses')
     is_active = models.BooleanField(default=True)
+    # Set when this warehouse was folded into another (migration 0129: Farmasi
+    # → Utama). Its stock and history now live in the target; a client still
+    # configured with this id — the Medya-Cashier till keeps one in its settings
+    # — is sent to the target by ``resolve()`` rather than refused.
+    merged_into = models.ForeignKey('self', on_delete=models.PROTECT, null=True, blank=True,
+                                    related_name='merged_from')
 
     class Meta:
         ordering = ['name']
 
     def __str__(self):
         return f'[{self.code}] {self.name}'
+
+    def resolve(self):
+        """The warehouse that holds this one's stock: itself, or its merge target."""
+        seen = {self.pk}
+        wh = self
+        while wh.merged_into_id and wh.merged_into_id not in seen:
+            seen.add(wh.merged_into_id)
+            wh = wh.merged_into
+        return wh
+
+    @classmethod
+    def resolve_id(cls, pk):
+        """``pk`` with a merged warehouse swapped for its target; falsy and unknown ids pass through."""
+        if not pk:
+            return pk
+        try:
+            return cls.objects.get(pk=pk).resolve().pk
+        except (cls.DoesNotExist, ValueError, TypeError):
+            return pk
 
 
 class InventoryBatch(models.Model):

@@ -662,6 +662,21 @@ Stock at 00:00 WIB of any day, *reconstructed* rather than read back:
 
 Covered by `tests/test_stock_snapshot.py` and `tests/test_stock_as_of.py`.
 
+### Merged warehouses (`Warehouse.merged_into`, migrations 0128/0129)
+0129 folded Farmasi into Utama: every FK to the source warehouse, found from the
+model registry (not a list), is re-pointed — except `StockSnapshotLine` and
+**unposted `IPOS-*` invoices** (they would count as pending sales against Utama
+and the till would refuse items; prod had not run `exclude_ipos_invoices` as of
+2026-12-02). Farmasi's stocked items are placed in Utama's opname template section
+`EKS GUDANG FARMASI`. A sale path that receives a warehouse id must call
+`.resolve()` / `Warehouse.resolve_id()` so a stale client (Medya-Cashier's
+`DefaultWarehouseId`) is redirected rather than refused; today that is
+`pos_items_page` and invoice create/update. `WarehouseSerializer` makes
+`merged_into` read-only and refuses `is_active=True` on a merged warehouse.
+Reversible from its `AuditLog` row. Dry-run on the 2026-11-27 prod copy: 25,581
+rows moved, 142 items in the new section (9 from other sections), reverse exact.
+Covered by `tests/test_warehouse_merge.py`.
+
 ### FIFO Inventory
 `InventoryBatch` tracks stock by batch. Stock-out deducts from oldest batch first (ordered by `input_date`).
 Restock (`_fifo_restock`) refills **newest-first**, so reversing and re-posting the same line can shift COGS

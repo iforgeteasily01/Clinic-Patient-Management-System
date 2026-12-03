@@ -54,7 +54,9 @@ class PosItemLookupView(APIView):
         raw_wh = request.GET.get('warehouse_id')
         if raw_wh:
             try:
-                warehouse = Warehouse.objects.get(pk=int(raw_wh))
+                # A till still set to a merged warehouse (Farmasi) is served
+                # from the one that now holds its stock.
+                warehouse = Warehouse.objects.get(pk=int(raw_wh)).resolve()
             except (ValueError, Warehouse.DoesNotExist):
                 return Response({'warehouse_id': f'Gudang {raw_wh} tidak ditemukan.'},
                                 status=status.HTTP_400_BAD_REQUEST)

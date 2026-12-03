@@ -514,10 +514,23 @@ class ItemSyncSerializer(serializers.ModelSerializer):
 
 class WarehouseSerializer(serializers.ModelSerializer):
     branch_name = serializers.CharField(source='branch.name', read_only=True, default=None)
+    merged_into_name = serializers.CharField(source='merged_into.name', read_only=True, default=None)
 
     class Meta:
         model = Warehouse
-        fields = ['id', 'code', 'name', 'is_active', 'branch', 'branch_name']
+        fields = ['id', 'code', 'name', 'is_active', 'branch', 'branch_name',
+                  'merged_into', 'merged_into_name']
+        # Set only by a merge migration; reactivating or re-pointing one by hand
+        # would split stock the books now hold in one place.
+        read_only_fields = ['merged_into']
+
+    def validate_is_active(self, value):
+        if value and self.instance is not None and self.instance.merged_into_id:
+            raise serializers.ValidationError(
+                f'Gudang ini sudah digabung ke {self.instance.merged_into.name}; '
+                'stoknya ada di sana dan tidak dapat diaktifkan lagi.'
+            )
+        return value
 
 
 class InventoryBatchSerializer(serializers.ModelSerializer):
