@@ -85,11 +85,13 @@ def send(payload: dict, timeout: float = 8):
     return ok, body[:200]
 
 
-def send_day(day: str, events: list[dict], timeout: float = 20):
+def send_day(day: str, events: list[dict], timeout: float = 65):
     """POST a chunk of one day's events to /api/sync.
 
     Returns (ok, parsed response or error text). An empty ``events`` list
-    only reads back what the dashboard holds for that day.
+    only reads back what the dashboard holds for that day. The timeout sits
+    just above /api/sync's 60 s ``maxDuration`` (cpms-dashboard-api/vercel.json),
+    so a slow chunk is answered by Vercel rather than abandoned here.
     """
     ok, body = _post_json(sync_url(), {'day': day, 'events': events}, timeout)
     if not ok:
