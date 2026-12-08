@@ -7,16 +7,17 @@
     DELETE /api/returns/<pk>/            void
 
 A return is written ``unposted`` and carries no ledger rows until a journal run
-sweeps its date -- the same lifecycle as every other document since Phase 2. The
-one thing that happens on save is *nothing physical*: stock goes back on the
-shelf at posting time, inside ``services.sales_returns.build_sales_return_legs``,
-because the FIFO cost the journal needs cannot be known without doing the
-restock. That mirrors the invoice exactly, whose FIFO deduction also waits.
+sweeps its date -- the same lifecycle as every other document since Phase 2.
+The stock does not wait for that run: restocked lines go back into the batches
+when the return is saved, each keeping the cost it restored for the journal
+(``services.sale_stock.apply_return_stock``). That mirrors the invoice, whose
+units leave the batches when the sale is saved. The one exception is a return
+against an older sale whose own stock has not left the batches yet; it
+restocks when the journal posts it, as before.
 
-Voiding is the same story in reverse. A return whose date has not been posted
-yet is simply flagged voided and drops out of the sweep. A return that has
-already posted needs its stock taken back off the shelf and a memo entry dated
-today -- see ``_void_posted_return``.
+Voiding is the same story in reverse. Restocked units are taken back out of the
+batches whether or not the return was journalled; a return that has already
+posted also gets a memo entry dated today -- see ``_void_posted_return``.
 """
 from decimal import Decimal, InvalidOperation
 
@@ -34,6 +35,7 @@ from ..models import (
 from ..services.branches import filter_by_branch, write_branch
 from ..services.cash_accounts import cash_bank_account_ids
 from ..services.journal_engine import is_date_posted, reverse_legset, write_legs
+from ..services.sale_stock import apply_return_stock, take_back_return_stock
 from ..services.sales_returns import (
     SalesReturnError, compute_refund, returnable_lines,
     validate_invoice, validate_lines,
@@ -215,6 +217,9 @@ class SalesReturnListCreateView(APIView):
             sales_return.total_refund = parts['total_refund']
             sales_return.save(update_fields=['total_refund'])
 
+            # Back into the batches now, not at the journal run.
+            apply_return_stock(sales_return)
+
             AuditLog.objects.create(
                 performed_by=_actor(request),
                 action='CREATE',
@@ -279,11 +284,15 @@ class SalesReturnDetailView(APIView):
                             status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
+            # The restocked units never really came back: out of the batches
+            # again, journalled or not. An older unposted return that has not
+            # restocked yet has nothing to take back.
+            take_back_return_stock(obj)
             if obj.posting_status == 'posted':
                 _void_posted_return(obj, _actor(request))
-            # An unposted return has no ledger rows and no restocked stock --
-            # nothing physical happened yet, so flagging it voided is the whole
-            # of the reversal. The sweep skips voided rows.
+            # An unposted return has no ledger rows, so beyond the stock,
+            # flagging it voided is the whole of the reversal. The sweep skips
+            # voided rows.
 
             obj.is_voided = True
             obj.voided_at = timezone.now()
@@ -305,20 +314,17 @@ class SalesReturnDetailView(APIView):
 
 
 def _void_posted_return(sales_return, actor):
-    """Undo a return that has already reached the ledger.
+    """Undo the journal entry of a return that has already reached the ledger.
 
-    Two things have to come back out: the journal entry, and the stock. The
-    entry is reversed as a memo dated **today** rather than by deleting rows,
-    because the original posting is history -- the same rule the invoice
-    void/edit memo path follows. The stock is deducted again, because a voided
-    return means those units were never actually returned to the shelf.
+    The entry is reversed as a memo dated **today** rather than by deleting
+    rows, because the original posting is history -- the same rule the invoice
+    void/edit memo path follows. The stock is the caller's job
+    (``take_back_return_stock``), done for every void, posted or not.
 
     ``reverse_legset`` is used rather than rebuilding the legs: rebuilding would
     re-run FIFO against today's batches and could reverse an amount that was
     never posted.
     """
-    from .inventory_page import _fifo_deduct
-
     entry = sales_return.journal_entries.order_by('id').first()
     if entry is not None:
         from ..services.journal_engine import legset_from_entry
@@ -333,14 +339,6 @@ def _void_posted_return(sales_return, actor):
             memo=f'Pembatalan retur {sales_return.return_number}',
             reverses=entry,
         )
-
-    warehouse_id = sales_return.warehouse_id or sales_return.invoice.warehouse_id
-    if warehouse_id:
-        for item in sales_return.items.select_related('item'):
-            if not item.restock or item.item_id is None or item.item.is_service:
-                continue
-            if item.quantity > 0:
-                _fifo_deduct(item.item_id, warehouse_id, item.quantity, commit=True)
 
 
 def _resolve_refund_target(data):

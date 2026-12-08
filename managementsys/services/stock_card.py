@@ -21,11 +21,13 @@ Four things a reader needs to know:
   actually left the batch — with the invoice's own date kept in the note.
   Caveat: a draw on a zero-value batch writes no ledger row, and a renamed item
   no longer matches its old descriptions; both would show as ``not_deducted``.
-* **Not every movement has happened yet.** A sale or a return moves stock when
-  the journal run posts it, not when it is saved (see ``build_invoice_legs`` and
-  ``sales_returns.build_return_legs``). Such rows are ``pending``. A sale that
-  will never move stock — an ``excluded`` invoice, or one with no warehouse — is
-  ``not_deducted``. Only ``applied`` rows count toward the running balance.
+* **Sales and returns move stock when they are saved** (``sale_stock.py``),
+  whatever the journal has done. The exception is a document saved before
+  migration 0130 that the journal has not posted yet: its stock moves at
+  posting, so its row is ``pending`` until then (or until
+  ``apply_pending_sale_stock`` draws it). A sale that will never move stock —
+  an ``excluded`` invoice, or one with no warehouse — is ``not_deducted``. Only
+  ``applied`` rows count toward the running balance.
 * **The running balance is a reconstruction, and it is checked.** It is compared
   with what the batches actually hold now. They can legitimately differ: a sale
   larger than the stock on hand deducts only what was there (the FIFO shortfall
@@ -204,10 +206,10 @@ def item_movements(item, *, warehouse_id: int | None = None) -> list[Movement]:
             st, why = NOT_DEDUCTED, 'Tidak memotong stok: dicatat manual di luar CPMS'
         elif inv.warehouse_id is None:
             st, why = NOT_DEDUCTED, 'Tidak memotong stok: faktur tanpa gudang'
-        elif inv.posting_status == 'posted':
+        elif inv.stock_is_out:
             st, why = APPLIED, ''
         else:
-            st, why = PENDING, ''
+            st, why = PENDING, 'Faktur lama: stok dipotong saat dijurnal'
         patient = inv.patient_no
         out.append(Movement(
             kind='sale', date=_local_date(moved_at), at=moved_at,
@@ -233,7 +235,7 @@ def item_movements(item, *, warehouse_id: int | None = None) -> list[Movement]:
         wh = rtn.warehouse or rtn.invoice.warehouse
         if wh is None:
             st = NOT_DEDUCTED
-        elif rtn.posting_status == 'posted':
+        elif rtn.stock_is_back:
             st = APPLIED
         else:
             st = PENDING

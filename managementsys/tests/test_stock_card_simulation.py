@@ -19,9 +19,10 @@ After every operation it checks:
 and, periodically, that paging, a date window and a kind filter return the
 same rows and the same per-row balances as the unfiltered card.
 
-Operations are only chosen when they are valid against stock that is *really*
-free — on hand minus sales still waiting for the journal run — so a correct
-system never hits a FIFO shortfall here. Shortfalls are tested separately at
+Sales and returns move stock when they are saved (real-time stock, migration
+0130), so every row the simulation creates is ``applied`` at once and a journal
+run moves nothing. Operations are only chosen when they are valid against stock
+that is *really* free, so a correct system never hits a FIFO shortfall here. Shortfalls are tested separately at
 the bottom, because there the card is *supposed* to disagree with the batches.
 
 ``STOCK_SIM_SEEDS`` / ``STOCK_SIM_STEPS`` / ``STOCK_SIM_SEED_START`` widen a run from the command line.
@@ -86,6 +87,28 @@ class Sim:
         """Stock an operation may take without starving a sale awaiting the journal."""
         return int(self.on_hand(item_id, wh_id) - self.pending_out(item_id, wh_id))
 
+    def history_allows(self, item_id, doc, delta):
+        """Would moving ``doc``'s row on this item's card by ``delta`` keep the
+        running balance at zero or above from that row on?
+
+        Edits and voids rewrite the past: a sale edited upward, or a return or
+        purchase removed, changes a row whose units later rows already used.
+        Free stock today can cover it while the history still dips below zero
+        in between — the card would rightly show that, so the simulation only
+        chooses the changes a real clinic could have made."""
+        item = next(it for it in self.items if it.id == item_id)
+        bal, seen = Decimal('0'), False
+        for r in reversed(self.card(item)['results']):
+            if r['status'] != 'applied':
+                continue
+            bal += Decimal(r['quantity_in'] or 0) - Decimal(r['quantity_out'] or 0)
+            if not seen and (r['document']['type'], r['document']['id']) == doc:
+                seen = True
+                bal += delta
+            if seen and bal < 0:
+                return False
+        return True
+
     def _ok(self, res, name):
         if 200 <= res.status_code < 300:
             self.log[name] += 1
@@ -137,6 +160,8 @@ class Sim:
         # Shrinking takes stock off the shelf, so it is bounded like any other draw.
         low = max(sold, d['qty'] - self.free(d['item'].id, d['wh'].id), 1)
         new_qty = self.rng.randint(low, d['qty'] + 20)
+        if not self.history_allows(d['item'].id, ('purchase_invoice', pid), new_qty - d['qty']):
+            return
         res = self.api.put(reverse('accounting-purchase-detail', args=[pid]),
                            self._po(d['item'], d['wh'], new_qty, d['cost']), format='json')
         if self._ok(res, 'purchase_edit'):
@@ -150,6 +175,8 @@ class Sim:
         pid = self.rng.choice(live)
         d = self.purchases[pid]
         if self.free(d['item'].id, d['wh'].id) < d['qty']:
+            return
+        if not self.history_allows(d['item'].id, ('purchase_invoice', pid), -d['qty']):
             return
         res = self.api.delete(reverse('accounting-purchase-detail', args=[pid]))
         if self._ok(res, 'purchase_void'):
@@ -187,7 +214,7 @@ class Sim:
         for ln in db_lines:
             self.expected[ln.item_id][('invoice', inv_id, ln.id)] = dict(
                 kind='sale', doc=('invoice', inv_id), qty=-Decimal(ln.quantity),
-                status='pending', wh=wh.id, patient=self.invoices[inv_id]['patient'])
+                status='applied', wh=wh.id, patient=self.invoices[inv_id]['patient'])
 
     def journal(self):
         res = self.api.post(reverse('accounting-journal-run'),
@@ -210,9 +237,12 @@ class Sim:
         inv_id = self.rng.choice(cands)
         d = self.invoices[inv_id]
         _, item_id, old = d['lines'][0]
-        # A posted edit re-draws at once: an increase is bounded by free stock.
-        room = self.free(item_id, d['wh']) if d['posted'] else self.free(item_id, d['wh'])
+        # An edit gives the old units back and re-draws at once, posted or not:
+        # an increase is bounded by free stock.
+        room = self.free(item_id, d['wh'])
         new = self.rng.randint(1, int(old) + max(0, min(room, 4)))
+        if new > old and not self.history_allows(item_id, ('invoice', inv_id), old - new):
+            return
         res = self.api.patch(reverse('invoice-detail', args=[inv_id]), {
             'grand_total': 10000 * new,
             'items': [{'item_id': item_id, 'quantity': new, 'price': 10000}]}, format='json')
@@ -224,7 +254,7 @@ class Sim:
         d['lines'] = [(ln.id, item_id, Decimal(new))]
         self.expected[item_id][('invoice', inv_id, ln.id)] = dict(
             kind='sale', doc=('invoice', inv_id), qty=-Decimal(new),
-            status='applied' if d['posted'] else 'pending', wh=d['wh'], patient=d['patient'])
+            status='applied', wh=d['wh'], patient=d['patient'])
 
     def invoice_void(self):
         cands = [i for i, d in self.invoices.items() if not d['voided'] and not d['returned']]
@@ -239,7 +269,8 @@ class Sim:
                 del self.expected[item_id][('invoice', inv_id, line_id)]
 
     def sales_return(self):
-        cands = [i for i, d in self.invoices.items() if not d['voided'] and d['posted']
+        # Journalled or not: the sale's units already left the batches.
+        cands = [i for i, d in self.invoices.items() if not d['voided']
                  and any(q - d['returned'][lid] > 0 for lid, _, q in d['lines'])]
         if not cands:
             return
@@ -262,7 +293,7 @@ class Sim:
         if restock:
             self.expected[item_id][('sales_return', rid)] = dict(
                 kind='sale_return', doc=('sales_return', rid), qty=Decimal(qty),
-                status='pending', wh=d['wh'], patient=d['patient'])
+                status='applied', wh=d['wh'], patient=d['patient'])
 
     def return_void(self):
         cands = [r for r, d in self.returns.items() if not d['voided']]
@@ -272,8 +303,10 @@ class Sim:
         d = self.returns[rid]
         lid, item_id, qty, restock = d['lines'][0]
         inv = self.invoices[d['inv']]
-        # Voiding a posted, restocked return takes the units back off the shelf.
-        if d['posted'] and restock and self.free(item_id, inv['wh']) < qty:
+        # Voiding a restocked return takes the units back off the shelf,
+        # journalled or not.
+        if restock and (self.free(item_id, inv['wh']) < qty or
+                        not self.history_allows(item_id, ('sales_return', rid), -Decimal(qty))):
             return
         res = self.api.delete(reverse('sales-return-detail', args=[rid]))
         if self._ok(res, 'return_void'):
@@ -551,7 +584,7 @@ def test_random_clinic_history_matches_the_card(manager_api, sim_accounts, seed)
 # ── Shortfalls: where the card is meant to disagree with the batches ─────────
 
 def test_a_sale_larger_than_the_shelf_shows_up_as_the_gap(manager_api, stock, gl_accounts):
-    """Two pending sales together exceed the 100 on hand. FIFO deducts what is
+    """Two sales together exceed the 100 on hand. FIFO deducts what is
     there and drops the rest, so the batches hit zero while the history says
     -20 — and the card must report exactly that 20, not paper over it.
 

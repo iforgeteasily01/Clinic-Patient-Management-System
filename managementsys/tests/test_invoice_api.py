@@ -41,9 +41,11 @@ def _run_journal(auth_api, through=None):
 
 @pytest.mark.django_db
 class TestInvoiceCreate:
-    def test_sale_is_unposted_at_creation(self, auth_api, stock, gl_accounts):
-        """Phase 2: creation writes zero LedgerEntry rows and leaves stock
-        untouched — both are deferred to the journal run."""
+    def test_sale_moves_stock_now_and_leaves_the_ledger_for_the_run(
+            self, auth_api, stock, gl_accounts):
+        """Creation writes zero LedgerEntry rows — the journal is deferred — but
+        the stock leaves the batches immediately, with its FIFO cost stored on
+        the line for the run to book."""
         payload = _payload(stock, gl_accounts, quantity=2, price=10000, grand_total=20000)
 
         res = auth_api.post(reverse("invoice-create"), payload, format="json")
@@ -52,9 +54,13 @@ class TestInvoiceCreate:
         inv = Invoice.objects.latest("id")
         assert inv.posting_status == "unposted"
         assert LedgerEntry.objects.filter(invoice=inv).count() == 0
+        assert inv.stock_moved_at is not None
 
         batch = InventoryBatch.objects.get(pk=stock["batch"].pk)
-        assert batch.quantity_remaining == Decimal("100.0000")
+        assert batch.quantity_remaining == Decimal("98.0000")
+        line = inv.items.get()
+        assert line.cogs == Decimal("10000.00")       # 2 × Rp 500.000 / 100
+        assert line.stock_shortfall == 0
 
     def test_sale_decrements_stock_and_writes_balanced_ledger_after_journal_run(
         self, auth_api, stock, gl_accounts,

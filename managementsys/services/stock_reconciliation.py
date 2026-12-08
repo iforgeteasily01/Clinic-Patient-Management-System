@@ -3,11 +3,12 @@
 Two jobs share this module because they share one number — *how much of an
 item a warehouse really has to give*:
 
-* **The sale guard.** A sale moves stock only when the journal run posts it
-  (``build_invoice_legs``), so the batches alone overstate what is free: units
-  already sold but not yet journalled are still in them. A sale may only take
+* **The sale guard.** A sale takes its stock out of the batches when it is
+  saved (``services/sale_stock.py``), so normally the batches *are* what is
+  free. The exception is a sale saved before migration 0130 that the journal
+  has not drawn yet: its units are still in the batches. A sale may only take
 
-      on hand − unposted sales − open opname shortages
+      on hand − those undrawn sales − open opname shortages
 
   of an item from a warehouse. Open opname *surpluses* are deliberately not
   added: those units have no batch yet, so a sale posted against them would hit
@@ -53,11 +54,15 @@ class ReconciliationError(Exception):
 def pending_sale_quantities(*, item_ids=None, warehouse_id=None, exclude_invoice_id=None):
     """``{(item_id, warehouse_id): qty}`` sold but not yet taken from the batches.
 
-    An unposted, non-voided invoice with a warehouse. ``excluded`` invoices never
-    move stock and invoices without a warehouse cannot, so neither counts.
+    Only a sale saved before migration 0130 can be in this state — every later
+    one drew its stock on save (``stock_moved_at`` set). So: unposted, not
+    voided, not yet moved, with a warehouse. ``excluded`` invoices never move
+    stock and invoices without a warehouse cannot, so neither counts. Empty once
+    ``manage.py apply_pending_sale_stock --apply`` has run.
     """
     qs = InvoiceItem.objects.filter(
         invoice__posting_status='unposted', invoice__is_voided=False,
+        invoice__stock_moved_at__isnull=True,
         invoice__warehouse__isnull=False, item__isnull=False, quantity__gt=0,
     )
     if item_ids is not None:
@@ -130,9 +135,10 @@ def free_quantity(item_id, warehouse_id, *, lock=False, exclude_invoice_id=None,
 def book_quantities(warehouse_id):
     """``{item_id: qty}`` an opname count of ``warehouse_id`` should find.
 
-    On hand, minus sales not yet journalled (they have left the shelf but not the
-    batches), plus the net of differences still open on the reconciliation page
-    (they are already known and must not be reported again).
+    On hand, minus pre-0130 sales the journal has not drawn yet (they have left
+    the shelf but not the batches), plus the net of differences still open on
+    the reconciliation page (they are already known and must not be reported
+    again).
     """
     from ..views.inventory_page import stock_valuation_by_item  # lazy: views import services
     book = {iid: v['qty_on_hand'] for iid, v in
@@ -157,8 +163,8 @@ def sale_stock_errors(lines, items_by_id, warehouse_id, *, credit=None,
 
     ``lines`` are the request's line dicts (``item_id``, ``quantity``). Service
     lines and free-text lines are not stock. ``credit`` is ``{item_id: qty}`` the
-    caller is giving back first — an edit of a posted invoice restocks its old
-    lines before re-drawing the new ones. Must run inside the caller's
+    caller is giving back first — an edit restocks the old lines' units before
+    drawing the new ones. Must run inside the caller's
     transaction: the batch rows stay locked until it commits.
     """
     wanted = defaultdict(lambda: ZERO)

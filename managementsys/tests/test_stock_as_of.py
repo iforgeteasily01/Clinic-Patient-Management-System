@@ -121,7 +121,7 @@ def test_a_batch_dated_today_had_not_arrived_at_the_start_of_today(manager_api, 
     assert Decimal(_row(_as_of(manager_api, _d(1)), stock['item'].code)['quantity']) == 100
 
 
-def test_a_posted_sale_is_rolled_back_a_pending_one_is_reported(manager_api, stock, gl_accounts):
+def test_a_sale_is_rolled_back_journalled_or_not(manager_api, stock, gl_accounts):
     _received_days_ago(stock)
     res = manager_api.post(reverse('invoice-create'), {
         'warehouse_id': stock['warehouse'].id,
@@ -131,7 +131,28 @@ def test_a_posted_sale_is_rolled_back_a_pending_one_is_reported(manager_api, sto
     }, format='json')
     assert res.status_code == 201, res.content
 
-    # Not journalled: the batch still holds 100 and the sale is only pending.
+    # Stock moved on save: tomorrow shows 96 before any journal run.
+    tomorrow = _row(_as_of(manager_api, _d(1)), stock['item'].code)
+    assert Decimal(tomorrow['quantity']) == 96
+    assert Decimal(tomorrow['pending_quantity']) == 0
+    start_of_today = _row(_as_of(manager_api, _today()), stock['item'].code)
+    assert Decimal(start_of_today['quantity']) == 100
+    assert Decimal(start_of_today['value']) == Decimal('500000')
+
+
+def test_a_posted_sale_is_rolled_back_a_pending_one_is_reported(manager_api, stock, gl_accounts):
+    from .test_journal_preview import _as_pre_0130
+    _received_days_ago(stock)
+    res = manager_api.post(reverse('invoice-create'), {
+        'warehouse_id': stock['warehouse'].id,
+        'payment_method_id': gl_accounts['cash_method'].id,
+        'grand_total': '40000',
+        'items': [{'item_id': stock['item'].id, 'price': '10000', 'quantity': 4}],
+    }, format='json')
+    assert res.status_code == 201, res.content
+    _as_pre_0130(Invoice.objects.get(), stock)
+
+    # An old sale, not journalled: the batch still holds 100 and it is pending.
     pending = _row(_as_of(manager_api, _d(1)), stock['item'].code)
     assert Decimal(pending['quantity']) == 100
     assert Decimal(pending['pending_quantity']) == 4

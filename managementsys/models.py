@@ -720,12 +720,26 @@ class Invoice(models.Model):
     # (see managementsys/services/journal_engine.py).
     branch = models.ForeignKey('Branch', on_delete=models.PROTECT, null=True, blank=True, related_name='invoices')
     posting_status     = models.CharField(max_length=10, choices=INVOICE_POSTING_STATUS_CHOICES, default='unposted')
+    # When this sale's physical lines were taken out of the batches. Set the
+    # moment the sale is saved (services/sale_stock.py), so stock is real time
+    # and never waits for the journal run; each line keeps the FIFO cost it
+    # drew (InvoiceItem.cogs) for the run to book. NULL on an invoice saved
+    # before migration 0130 that has not moved stock yet — the journal run
+    # still draws those at posting — and on excluded invoices, which never move
+    # stock. ``manage.py apply_pending_sale_stock`` draws the leftovers now.
+    stock_moved_at     = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ['-datetime']
 
     def __str__(self):
         return self.invoice_number
+
+    @property
+    def stock_is_out(self):
+        """Whether this sale's units have left the batches: drawn on save, or
+        (an invoice from before 0130) drawn when the journal posted it."""
+        return self.stock_moved_at is not None or self.posting_status == 'posted'
 
     NUMBER_ATTEMPTS = 50
 
@@ -772,6 +786,14 @@ class InvoiceItem(models.Model):
     quantity     = models.DecimalField(max_digits=14, decimal_places=3)
     price        = models.DecimalField(max_digits=14, decimal_places=2)
     discount_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    # FIFO cost of the units this line took from the batches, captured when it
+    # took them — it cannot be recomputed later, the batches move on (same
+    # reason as StockOutLog.value). The journal run books exactly this as COGS.
+    # ``stock_shortfall`` is what the warehouse could not supply; those units
+    # never left a batch and carry no cost. Both stay 0 until the invoice's
+    # ``stock_moved_at`` is set.
+    cogs            = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    stock_shortfall = models.DecimalField(max_digits=14, decimal_places=3, default=0)
 
     class Meta:
         ordering = ['id']
@@ -838,8 +860,10 @@ class SalesReturn(models.Model):
     Follows the same Phase-2 lifecycle as every other journal document. A return
     is written ``unposted`` with zero ledger rows; a journal run sweeps its date
     and posts it, reversing the revenue and (for restocked physical lines) the
-    COGS. FIFO restock therefore happens **at posting time**, not on save —
-    exactly mirroring the invoice, whose FIFO deduction also waits for the run.
+    COGS. The **stock** does not wait for that run: restocked lines go back into
+    the batches when the return is saved, and each keeps the cost it restored
+    (``SalesReturnItem.cogs_reversed``) for the run to book — the mirror of the
+    invoice, whose units leave the batches when the sale is saved.
 
     What the refund is worth is computed, never typed — see
     ``services.sales_returns.compute_refund``. A restocking fee or a partial
@@ -904,10 +928,20 @@ class SalesReturn(models.Model):
                                   related_name='voided_sales_returns')
 
     posting_status = models.CharField(max_length=10, choices=POSTING_STATUS_CHOICES, default='unposted')
+    # When the restocked lines went back into the batches (on save, since
+    # migration 0130). NULL on an older return the journal has not posted yet —
+    # the run still restocks those — and on a return against a sale whose own
+    # stock has not left the batches yet, which restocks at posting.
+    stock_moved_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ['-datetime', '-id']
         verbose_name = 'Sales Return'
+
+    @property
+    def stock_is_back(self):
+        """Whether the restocked lines are already in the batches."""
+        return self.stock_moved_at is not None or self.posting_status == 'posted'
 
     def __str__(self):
         return self.return_number or f'RTN-{self.pk}'
@@ -929,9 +963,9 @@ class SalesReturnItem(models.Model):
     actually paid, so a price change or a promotion expiring between the sale
     and the return must not alter it.
 
-    ``cogs_reversed`` is captured when the restock actually happens, for the
-    same reason ``StockOutLog.value`` is: the batches have moved on by the time
-    anyone asks, so it cannot be recomputed afterwards.
+    ``cogs_reversed`` is captured when the restock actually happens (on save),
+    for the same reason ``StockOutLog.value`` is: the batches have moved on by
+    the time anyone asks, so it cannot be recomputed afterwards.
     """
     sales_return = models.ForeignKey('SalesReturn', on_delete=models.CASCADE, related_name='items')
     invoice_item = models.ForeignKey('InvoiceItem', on_delete=models.PROTECT,

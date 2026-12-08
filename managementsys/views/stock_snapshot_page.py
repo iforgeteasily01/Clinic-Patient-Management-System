@@ -232,7 +232,7 @@ def _flag_text(it):
     if it.get('uncovered_quantity'):
         notes.append(f'{it["uncovered_quantity"].normalize():f} unit tanpa batch')
     if it.get('pending_quantity'):
-        notes.append(f'{(-it["pending_quantity"]).normalize():f} belum dijurnal')
+        notes.append(f'{(-it["pending_quantity"]).normalize():f} belum dipotong (faktur lama)')
     if it.get('is_service'):
         notes.append('Item layanan memegang stok')
     return '; '.join(notes)
@@ -248,8 +248,8 @@ def _snapshot_summary(snap, base):
         ['Saldo GL Persediaan (1300000)',
          float(rec['gl_balance']) if rec['gl_balance'] is not None else 'Tidak ada'],
         ['Selisih batch − GL', float(rec['difference']) if rec['difference'] is not None else ''],
-        ['+ Pembelian & surplus opname belum dijurnal', float(snap.unposted_purchase_value)],
-        ['− Stok keluar & susut opname belum dijurnal', float(snap.unposted_stock_out_value)],
+        ['+ Pembelian, retur & surplus opname belum dijurnal', float(snap.unposted_purchase_value)],
+        ['− Penjualan, stok keluar & susut opname belum dijurnal', float(snap.unposted_stock_out_value)],
         ['Selisih tak terjelaskan',
          float(rec['unexplained_difference']) if rec['unexplained_difference'] is not None else ''],
     ]
@@ -470,7 +470,7 @@ class StockAsOfExportView(APIView):
             ['Selisih stok − GL', float(res['difference']) if res['difference'] is not None else ''],
             ['Item dengan riwayat tidak lengkap', res['items_with_gap']],
             ['Item dengan qty negatif / tanpa batch', res['items_flagged']],
-            ['Qty penjualan belum dijurnal (belum dipotong)', float(-res['pending_movements_qty'])],
+            ['Qty penjualan lama belum dipotong (menunggu jurnal)', float(-res['pending_movements_qty'])],
         ]
         if warehouse_id:
             summary.append(['Catatan', 'Saldo GL berlaku untuk semua gudang'])

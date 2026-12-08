@@ -1,6 +1,6 @@
 import io
 import logging
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 import openpyxl
 from django.db import transaction
@@ -24,12 +24,13 @@ from ..models import (
 )
 from ..services.branches import filter_by_branch, write_branch
 from ..services.cash_accounts import cash_bank_account_ids
-from ..services.stock_reconciliation import sale_stock_errors
-from ..services.journal_engine import LegSet, _apply_balance, _le, _post_legs, _revenue_legs
-from .crm_page import refresh_crm_profile
-from .inventory_page import (
-    FifoSimulation, _fifo_deduct, _fifo_restock,
+from ..services.sale_stock import (
+    apply_invoice_stock, cogs_to_reverse, restock_invoice_lines,
 )
+from ..services.stock_reconciliation import sale_stock_errors
+from ..services.journal_engine import CENT, LegSet, _apply_balance, _le, _post_legs, _revenue_legs
+from .crm_page import refresh_crm_profile
+from .inventory_page import _fifo_deduct
 from .promotion_page import validate_promotion
 from ..vercel_push import schedule_invoice_push, schedule_invoice_void_push
 
@@ -145,11 +146,33 @@ def _qty(value):
     return format(d.quantize(Decimal(1)) if d == d.to_integral() else d.normalize(), 'f')
 
 
+def invoice_line_dicts(invoice):
+    """``(line_dicts, items_by_id)`` for an invoice, read from its saved lines.
+
+    The one shape every poster hands ``build_invoice_legs`` — the journal
+    preview, the commit, the unattended run and the edit memo — so all of them
+    see the same line ids and the same stored cost.
+    """
+    items = list(
+        invoice.items
+        .select_related('item__item_category__revenue_account')
+        .all()
+    )
+    items_by_id = {it.item_id: it.item for it in items if it.item_id}
+    line_dicts = [
+        {'id': it.pk, 'item_id': it.item_id, 'item_name': it.item_name,
+         'quantity': it.quantity, 'price': it.price,
+         'cogs': it.cogs, 'stock_shortfall': it.stock_shortfall}
+        for it in items
+    ]
+    return line_dicts, items_by_id
+
+
 def build_invoice_legs(invoice, line_items, items_by_id, *, deduct=True, sim=None):
     """Every journal leg a completed invoice produces, as a LegSet:
       - Cash/payment account  += grand_total  (DEBIT asset)
       - Per service line: revenue for the treatment's category  (CREDIT revenue)
-      - Per physical line (is_service=False): FIFO deduct stock, then
+      - Per physical line (is_service=False): the line's FIFO cost,
         inventory asset -= COGS  (CREDIT asset),  COGS account += COGS  (DEBIT COGS)
     Routing:
       - Services (treatments) post to their item_category's revenue accounts.
@@ -158,16 +181,25 @@ def build_invoice_legs(invoice, line_items, items_by_id, *, deduct=True, sim=Non
         Products Sold), regardless of item_category.
     These product accounts also serve as the fallback when a service has no category.
 
-    ``deduct`` is the one thing that makes this *not* a pure function. The COGS
-    legs are a result of FIFO consumption, not an input to it, so a real posting
-    must actually consume stock to know what to post. With ``deduct=False`` the
-    FIFO walk runs against a ``FifoSimulation`` instead — no rows are touched,
-    and the resulting COGS legs are flagged ``is_estimated`` because stock can
-    move between a preview and its commit. Pass one ``sim`` for the whole
-    preview so repeated draws on the same batch stay honest.
+    Where the cost comes from depends on when the stock moved:
+
+    * **On save** (``invoice.stock_moved_at`` set — every sale since migration
+      0130). The units left the batches when the sale was saved and each line
+      stored what they cost (``cogs`` / ``stock_shortfall`` in its dict, see
+      ``invoice_line_dicts``). This books exactly that. Nothing is drawn, the
+      answer is the same in preview and commit, and the legs are not estimates.
+    * **Not yet** (an invoice saved before 0130 and still unposted). The old
+      rule: the COGS legs are a result of FIFO consumption, so a real posting
+      (``deduct=True``) consumes the stock to learn the cost, and records it on
+      the lines and stamps ``stock_moved_at`` so the invoice behaves like a new
+      one from then on. With ``deduct=False`` the walk runs against a
+      ``FifoSimulation`` instead — no rows touched, legs flagged
+      ``is_estimated``. Pass one ``sim`` for the whole preview so repeated draws
+      on the same batch stay honest.
     """
     inv_no = invoice.invoice_number
     legset = LegSet(memo=f'Invoice {inv_no}')
+    moved = invoice.stock_moved_at is not None
 
     # Cash, revenue, tax, additional charges and the discount plug, as one
     # self-balancing block covering every line — including lines with no item FK.
@@ -179,14 +211,18 @@ def build_invoice_legs(invoice, line_items, items_by_id, *, deduct=True, sim=Non
     fallback_cogs = ChartOfAccounts.objects.filter(account_number=5100000).first()
     inventory_asset = ChartOfAccounts.objects.filter(account_number=1300000).first()
 
-    def cogs_pair(amount, label_asset, label_cogs):
+    def cogs_pair(amount, label_asset, label_cogs, estimated):
         """The balanced inventory/COGS pair for one consumption event."""
         if inventory_asset:
-            legset.add(inventory_asset, 'credit', amount, label_asset, is_estimated=not deduct)
+            legset.add(inventory_asset, 'credit', amount, label_asset, is_estimated=estimated)
         if fallback_cogs:
-            legset.add(fallback_cogs, 'debit', amount, label_cogs, is_estimated=not deduct)
+            legset.add(fallback_cogs, 'debit', amount, label_cogs, is_estimated=estimated)
         if not inventory_asset or not fallback_cogs:
             legset.warnings.append('Akun persediaan/HPP tidak lengkap — HPP tidak dijurnal.')
+
+    # A pre-0130 invoice drawn here, at posting: the cost each line got, so it
+    # can be stored and the invoice treated as moved from now on.
+    drawn_at_posting = []
 
     for line in line_items:
         if not line.get('item_id'):
@@ -195,10 +231,18 @@ def build_invoice_legs(invoice, line_items, items_by_id, *, deduct=True, sim=Non
 
         if not item.is_service and invoice.warehouse_id:
             if line['quantity'] > 0:
-                shortfall, cogs_amount = _fifo_deduct(
-                    item.id, invoice.warehouse_id, line['quantity'],
-                    commit=deduct, sim=sim,
-                )
+                if moved:
+                    shortfall = Decimal(line.get('stock_shortfall') or 0)
+                    cogs_amount = Decimal(line.get('cogs') or 0)
+                    estimated = False
+                else:
+                    shortfall, cogs_amount = _fifo_deduct(
+                        item.id, invoice.warehouse_id, line['quantity'],
+                        commit=deduct, sim=sim,
+                    )
+                    estimated = not deduct
+                    if deduct:
+                        drawn_at_posting.append((line.get('id'), cogs_amount, shortfall))
                 # The routine FIFO estimate is not a problem — it is recomputed
                 # at commit. These two are: each means the cost posted for this
                 # sale is understated, and nothing else would say so.
@@ -213,10 +257,17 @@ def build_invoice_legs(invoice, line_items, items_by_id, *, deduct=True, sim=Non
                         f'HPP nol: {item.name} diambil dari batch tanpa nilai '
                         '(stok masuk tanpa pembelian).'
                     )
-                if cogs_amount > 0:
-                    cogs_pair(cogs_amount,
+                # FIFO cost is unit cost x quantity, unrounded (Rp 100.000 / 3
+                # units = 33333.333…). Round it to the cent here, once: the
+                # staged preview and the ledger both store 2 decimals, so an
+                # unrounded figure made the commit report a "difference from
+                # preview" that displayed as two identical amounts.
+                cogs_posted = cogs_amount.quantize(CENT, rounding=ROUND_HALF_UP)
+                if cogs_posted > 0:
+                    cogs_pair(cogs_posted,
                               f'Invoice {inv_no} – FIFO deduction: {item.name}',
-                              f'Invoice {inv_no} – COGS: {item.name}')
+                              f'Invoice {inv_no} – COGS: {item.name}',
+                              estimated)
         elif not item.is_service and line['quantity'] > 0:
             # No warehouse means no batch to draw from: the stock never moves
             # and no cost is posted. Silently skipping this is how months of
@@ -235,22 +286,66 @@ def build_invoice_legs(invoice, line_items, items_by_id, *, deduct=True, sim=Non
         # was precise and wrong. Cost of sales for treatments is now entered by
         # hand as a periodic journal (see migration 0107).
 
+    # A pre-0130 invoice just drew its stock here. Keep what each line cost, so
+    # a later void or edit reverses exactly what this posting books, and mark
+    # the stock moved. Only when every line came with its id (the dicts from
+    # invoice_line_dicts): a caller passing request data cannot be matched to
+    # rows, and stamping without the costs would make them read as zero.
+    if deduct and not moved and invoice.pk and all(l.get('id') for l in line_items):
+        from ..services.sale_stock import _q  # local: same rounding as the save path
+        for line_id, cost, shortfall in drawn_at_posting:
+            InvoiceItem.objects.filter(pk=line_id).update(
+                cogs=_q(cost), stock_shortfall=shortfall)
+        invoice.stock_moved_at = timezone.now()
+        Invoice.objects.filter(pk=invoice.pk).update(stock_moved_at=invoice.stock_moved_at)
+
     return legset
 
 
-def _post_accounting(invoice, line_items, items_by_id, memo_date=None, source_type='invoice'):
+def _post_accounting(invoice, line_items, items_by_id, memo_date=None, source_type='invoice',
+                     include_cogs=True):
     """Write the invoice's journal legs and roll every affected balance.
 
-    The arithmetic — and the FIFO consumption it depends on — lives in
-    ``build_invoice_legs``. This is the thin writer, kept so every existing
-    create/edit/void call site is unchanged.
+    The arithmetic lives in ``build_invoice_legs``. ``include_cogs=False``
+    writes the revenue block only — the edit memo uses it when the edit left
+    the stock alone, so the COGS already booked stays where it is instead of
+    being reversed and re-booked for nothing.
     """
-    legset = build_invoice_legs(invoice, line_items, items_by_id, deduct=True)
-    _post_legs(
-        invoice,
-        [(l.account, l.entry_type, l.amount, l.description) for l in legset.legs],
-        date=memo_date, source_type=source_type,
+    if include_cogs:
+        legset = build_invoice_legs(invoice, line_items, items_by_id, deduct=True)
+        legs = [(l.account, l.entry_type, l.amount, l.description) for l in legset.legs]
+    else:
+        legs = _revenue_legs(invoice, _lines_from_dicts(line_items, items_by_id))
+    _post_legs(invoice, legs, date=memo_date, source_type=source_type)
+
+
+def _stock_signature(lines):
+    """What an invoice's lines ask of the batches: sorted (item_id, quantity)
+    of its physical, positive lines. ``lines`` yields (item_id, quantity, item).
+    Two invoices with equal signatures draw the same units."""
+    return sorted(
+        (item_id, Decimal(str(qty)))
+        for item_id, qty, item in lines
+        if item is not None and not item.is_service and Decimal(str(qty)) > 0
     )
+
+
+def _carry_line_costs(old_instances, invoice):
+    """Give re-created lines the cost their identical predecessors stored.
+
+    An edit replaces every line row even when the lines read the same. Matched
+    on (item, quantity) in order, so duplicates pair up one for one.
+    """
+    pool = {}
+    for old in old_instances:
+        if old.item_id and (old.cogs or old.stock_shortfall):
+            pool.setdefault((old.item_id, old.quantity), []).append(old)
+    for line in invoice.items.all():
+        match = pool.get((line.item_id, line.quantity))
+        if match:
+            old = match.pop(0)
+            line.cogs, line.stock_shortfall = old.cogs, old.stock_shortfall
+            line.save(update_fields=['cogs', 'stock_shortfall'])
 
 
 def _snapshot_scalars(invoice):
@@ -272,7 +367,8 @@ def _snapshot_scalars(invoice):
 
 
 def _reverse_accounting_instances(payment_method_id, grand_total, item_instances, warehouse_id,
-                                  invoice=None, old_scalars=None, memo_date=None, source_type='invoice'):
+                                  invoice=None, old_scalars=None, memo_date=None, source_type='invoice',
+                                  cogs_reversals=None):
     """
     Reverse every accounting entry that _post_accounting originally made,
     using InvoiceItem model instances (with item relations already prefetched).
@@ -282,6 +378,14 @@ def _reverse_accounting_instances(payment_method_id, grand_total, item_instances
     ``memo_date``/``source_type`` let the void/edit-memo path (Phase 2) stamp
     these reversal rows as today-dated, tagged 'void_memo'/'edit_memo' instead
     of the historic 'invoice' rows on the original transaction date.
+
+    This is journal only. It does **not** move stock: the caller gives the units
+    back (``sale_stock.restock_invoice_lines``) whether or not the invoice was
+    ever journalled, because stock moves on save. ``cogs_reversals`` is the
+    ``[(item, cost)]`` to credit back out of COGS — from
+    ``sale_stock.cogs_to_reverse``, i.e. the cost the posting booked. ``None``
+    leaves the COGS legs alone (an edit that did not touch the stock).
+    ``warehouse_id`` is kept for the call signature and no longer read.
     """
     inv_no = invoice.invoice_number if invoice else '?'
 
@@ -335,39 +439,34 @@ def _reverse_accounting_instances(payment_method_id, grand_total, item_instances
     fallback_cogs    = ChartOfAccounts.objects.filter(account_number=5100000).first()
     inventory_asset  = ChartOfAccounts.objects.filter(account_number=1300000).first()
 
-    for inst in item_instances:
-        if not inst.item_id:
+    # Mirror of build_invoice_legs: COGS always posts to the shared fallback.
+    # The descriptions are read back by stock_card._imported_invoices_that_drew
+    # ('FIFO restock: <item>'), so they stay word for word.
+    for item, cogs_amount in (cogs_reversals or []):
+        if cogs_amount <= 0:
             continue
-        item = inst.item
-        # Mirror of _post_accounting: COGS always posts to the shared fallback.
-        cogs_acct    = fallback_cogs
+        if inventory_asset:
+            ChartOfAccounts.objects.filter(pk=inventory_asset.pk).update(
+                balance=F('balance') + cogs_amount
+            )
+            if invoice:
+                _le(inventory_asset, 'debit', cogs_amount, invoice,
+                    f'Invoice {inv_no} – FIFO restock: {item.name}',
+                    date=memo_date, source_type=source_type)
+        if fallback_cogs:
+            ChartOfAccounts.objects.filter(pk=fallback_cogs.pk).update(
+                balance=F('balance') - cogs_amount
+            )
+            if invoice:
+                _le(fallback_cogs, 'credit', cogs_amount, invoice,
+                    f'Invoice {inv_no} – COGS correction: {item.name}',
+                    date=memo_date, source_type=source_type)
 
-        if not item.is_service and warehouse_id:
-            if inst.quantity > 0:
-                cogs_amount = _fifo_restock(item.id, warehouse_id, inst.quantity)
-                if cogs_amount > 0:
-                    if inventory_asset:
-                        ChartOfAccounts.objects.filter(pk=inventory_asset.pk).update(
-                            balance=F('balance') + cogs_amount
-                        )
-                        if invoice:
-                            _le(inventory_asset, 'debit', cogs_amount, invoice,
-                                f'Invoice {inv_no} – FIFO restock: {item.name}',
-                                date=memo_date, source_type=source_type)
-                    if cogs_acct:
-                        ChartOfAccounts.objects.filter(pk=cogs_acct.pk).update(
-                            balance=F('balance') - cogs_amount
-                        )
-                        if invoice:
-                            _le(cogs_acct, 'credit', cogs_amount, invoice,
-                                f'Invoice {inv_no} – COGS correction: {item.name}',
-                                date=memo_date, source_type=source_type)
-
-        # Service lines consume nothing, so there is nothing to give back.
-        # The TreatmentMaterial bill-of-materials this used to mirror was removed
-        # (migration 0107) — see the matching note in build_invoice_legs. Keeping
-        # a reversal for a deduction that no longer happens would credit stock
-        # the sale never took.
+    # Service lines consume nothing, so there is nothing to give back.
+    # The TreatmentMaterial bill-of-materials this used to mirror was removed
+    # (migration 0107) — see the matching note in build_invoice_legs. Keeping
+    # a reversal for a deduction that no longer happens would credit stock
+    # the sale never took.
 
 
 def _handle_packages(invoice, patient, line_items, items_by_id):
@@ -661,7 +760,8 @@ class InvoiceCreateView(APIView):
 
         # ── Stock must exist ──────────────────────────────────────────────────
         # A physical product is sold from a named warehouse that has the units
-        # free — on hand minus sales still awaiting the journal run. Without a
+        # free — on hand, minus any pre-0130 sale still waiting for the journal
+        # run to draw it, minus open opname shortages. Without a
         # warehouse the sale could never draw stock or post its COGS (8.5k lines
         # did exactly that before this check). Locks the batch rows, so two tills
         # selling the last unit serialise here.
@@ -712,11 +812,18 @@ class InvoiceCreateView(APIView):
                 row.invoice = invoice
             InvoicePayment.objects.bulk_create(split_rows)
 
-        # ── Accounting + stock deduction ──────────────────────────────────────
+        # ── Stock: out of the batches now ─────────────────────────────────────
+        # Real time, in this transaction: the guard above locked the batch rows,
+        # so the units it found free are the units taken here. Each line keeps
+        # its FIFO cost for the journal. See services/sale_stock.py.
+        apply_invoice_stock(invoice)
+
+        # ── Accounting ────────────────────────────────────────────────────────
         # Phase 2: journal posting is deferred. A brand-new invoice always
         # starts posting_status='unposted' (the model default) and carries
         # zero LedgerEntry rows until POST /api/accounting/journal/run/ sweeps
         # its transaction date — see managementsys/services/journal_engine.py.
+        # Only the ledger waits; the stock has already moved.
 
         # ── Treatment Packages: sales + redemptions ───────────────────────────
         # Sale: any line whose item is a TreatmentPackage.catalog_item creates
@@ -913,27 +1020,43 @@ class InvoiceDetailView(APIView):
 
         # ── Stock must exist (same rule as create) ────────────────────────────
         # Only when the lines or the warehouse change; an excluded invoice never
-        # moves stock, so it is not held to it. This invoice's own old lines are
-        # credited back where they draw on the same warehouse: unposted, they sit
-        # in the pending total; posted, the edit restocks them before re-drawing.
+        # moves stock, so it is not held to it. Such an edit gives the old lines'
+        # units back and draws the new lines, now — see the stock block below.
+        # This invoice's own old lines are therefore credited where they draw on
+        # the same warehouse: already out of the batches, they come back first;
+        # a pre-0130 invoice not drawn yet sits in the pending total instead,
+        # which exclude_invoice_id drops.
         new_wh_id = (Warehouse.resolve_id(data.get('warehouse_id')) or None) if 'warehouse_id' in data else invoice.warehouse_id
-        if (invoice.posting_status != 'excluded'
-                and (replacing_items or new_wh_id != invoice.warehouse_id)):
+        # A stock change is a different warehouse or different physical lines —
+        # not merely "items were sent": the edit dialog re-submits every line on
+        # a save that changed nothing, and that must not give the units back and
+        # draw them again (nor write a memo pair for it).
+        old_signature = _stock_signature(
+            (it.item_id, it.quantity, it.item)
+            for it in invoice.items.select_related('item') if it.item_id)
+        new_signature = (
+            _stock_signature(
+                (l['item_id'], l['quantity'], new_items_by_id.get(l['item_id']))
+                for l in data['items'] if l.get('item_id'))
+            if replacing_items else old_signature)
+        stock_changed = (invoice.posting_status != 'excluded'
+                         and (new_signature != old_signature
+                              or new_wh_id != invoice.warehouse_id))
+        if stock_changed:
             if replacing_items:
                 check_lines, check_items = data['items'], new_items_by_id
             else:
                 current = list(invoice.items.select_related('item'))
                 check_lines = [{'item_id': it.item_id, 'quantity': it.quantity} for it in current]
                 check_items = {it.item_id: it.item for it in current if it.item_id}
-            # Unposted: its lines are dropped from the pending total by
-            # exclude_invoice_id. Posted: they are not pending, they were drawn —
-            # and the edit gives them back first, so they are credited instead.
             credit = {}
-            if (invoice.posting_status == 'posted' and invoice.warehouse_id
+            if (invoice.stock_is_out and invoice.warehouse_id
                     and invoice.warehouse_id == new_wh_id):
+                moved = invoice.stock_moved_at is not None
                 for it in invoice.items.all():
                     if it.item_id and it.quantity > 0:
-                        credit[it.item_id] = credit.get(it.item_id, Decimal('0')) + it.quantity
+                        back = it.quantity - (it.stock_shortfall if moved else Decimal('0'))
+                        credit[it.item_id] = credit.get(it.item_id, Decimal('0')) + back
             stock_errors = sale_stock_errors(
                 check_lines, check_items, new_wh_id, credit=credit,
                 exclude_invoice_id=invoice.id)
@@ -968,6 +1091,11 @@ class InvoiceDetailView(APIView):
         old_payment_method_id = invoice.payment_method_id
         old_warehouse_id      = invoice.warehouse_id
         old_patient           = invoice.patient_no
+        # Where the old lines' units are now: out of the batches (drawn on save,
+        # or by the journal for a pre-0130 invoice), and whether each line's
+        # cost was stored when it was drawn.
+        old_stock_out         = invoice.stock_is_out
+        old_stock_moved       = invoice.stock_moved_at is not None
         old_item_instances    = list(
             invoice.items
             .select_related(
@@ -1076,6 +1204,23 @@ class InvoiceDetailView(APIView):
             new_line_items_data = data['items']
             changes.append('items')
 
+        # ── Stock: give the old lines back, draw the new ones — now ──────────
+        # Whatever the journal has or has not done. Old lines whose units are
+        # still in the batches (a pre-0130 invoice the run has not drawn) have
+        # nothing to give back. ``restocked`` is the cost each give-back
+        # restored, needed only to reverse a pre-0130 posting that never stored
+        # its cost.
+        restocked = {}
+        if stock_changed:
+            if old_stock_out:
+                restocked = restock_invoice_lines(old_item_instances, old_warehouse_id,
+                                                  moved=old_stock_moved)
+            apply_invoice_stock(invoice, redraw=True)
+        elif replacing_items and old_stock_moved:
+            # Same physical lines re-created as new rows: the units never moved,
+            # so the new rows inherit the cost the old ones stored.
+            _carry_line_costs(old_item_instances, invoice)
+
         # ── Accounting: reverse old entries, re-apply for new state ──────────
         # Phase 2: an invoice whose transaction date has never been posted
         # (posting_status='unposted') carries zero LedgerEntry rows — editing
@@ -1100,15 +1245,24 @@ class InvoiceDetailView(APIView):
         )
         gl_changed = invoice_gl_fingerprint(invoice, splits=after_splits) != gl_before
 
-        was_posted = invoice.posting_status == 'posted' and gl_changed
+        # A redraw always gets a memo on a posted invoice, even when the lines
+        # read the same: the units were given back and drawn again, and the cost
+        # the redraw stored is what a later void will reverse, so the ledger has
+        # to carry that cost too.
+        was_posted = invoice.posting_status == 'posted' and (gl_changed or stock_changed)
         memo_date = timezone.now().date() if was_posted else None
         memo_source = 'edit_memo' if was_posted else 'invoice'
 
         if was_posted:
+            # COGS legs only when the stock moved: otherwise the cost already
+            # booked is still right and stays as it is.
             _reverse_accounting_instances(
                 old_payment_method_id, old_grand_total, old_item_instances, old_warehouse_id,
                 invoice=invoice, old_scalars=old_scalars,
                 memo_date=memo_date, source_type=memo_source,
+                cogs_reversals=(cogs_to_reverse(old_item_instances, restocked,
+                                                moved=old_stock_moved)
+                                if stock_changed else None),
             )
 
         # Old legs are unwound; the new split can go in now. An edit that leaves
@@ -1130,27 +1284,21 @@ class InvoiceDetailView(APIView):
                 invoice.save(update_fields=['payment_method', 'payment_account'])
             changes.append('payments')
 
+        # The repost reads the lines as saved — with the cost the redraw stored,
+        # when there was one — rather than the request's dicts, which carry no
+        # cost. With the stock untouched, only the revenue block is reposted.
         if new_line_items_data is not None:
             _reverse_packages(invoice)
             if was_posted:
-                _post_accounting(invoice, new_line_items_data, new_items_by_id,
-                                  memo_date=memo_date, source_type=memo_source)
+                _post_accounting(invoice, *invoice_line_dicts(invoice),
+                                 memo_date=memo_date, source_type=memo_source,
+                                 include_cogs=stock_changed)
             _handle_packages(invoice, invoice.patient_no, new_line_items_data, new_items_by_id)
         else:
             if was_posted:
-                # Items unchanged — re-apply using old instances converted to dict format
-                old_lines_as_dicts = [
-                    {'item_id': inst.item_id, 'item_name': inst.item_name,
-                     'quantity': inst.quantity, 'price': inst.price}
-                    for inst in old_item_instances
-                ]
-                old_items_by_id = {
-                    inst.item_id: inst.item
-                    for inst in old_item_instances
-                    if inst.item_id
-                }
-                _post_accounting(invoice, old_lines_as_dicts, old_items_by_id,
-                                  memo_date=memo_date, source_type=memo_source)
+                _post_accounting(invoice, *invoice_line_dicts(invoice),
+                                 memo_date=memo_date, source_type=memo_source,
+                                 include_cogs=stock_changed)
 
         AuditLog.objects.create(
             performed_by=_actor(request),
@@ -1208,13 +1356,24 @@ class InvoiceDetailView(APIView):
         inv_no = invoice.invoice_number
         patient = invoice.patient_no
 
+        # Stock first, and whatever the journal has done: units that left the
+        # batches go back now. A pre-0130 invoice the journal has not drawn yet
+        # still has its units in the batches — nothing to give back.
+        moved = invoice.stock_moved_at is not None
+        restocked = {}
+        if invoice.stock_is_out:
+            restocked = restock_invoice_lines(old_item_instances, invoice.warehouse_id,
+                                              moved=moved)
+
         # Phase 2: an unposted invoice has no LedgerEntry rows to reverse — void
         # it with zero journal impact (the next journal run will simply skip it,
         # see the sweep query's posting_status filter). A posted invoice gets a
         # same-day reversing "void memo" instead of touching its original
         # transaction date: dated today, tagged source_type='void_memo',
         # referencing this invoice. The original day's JournalDayLog is left
-        # untouched either way.
+        # untouched either way. The COGS reversed is the cost the posting booked
+        # (the line's stored cost; for a pre-0130 posting, what the restock
+        # restored).
         was_posted = invoice.posting_status == 'posted'
         if was_posted:
             _reverse_accounting_instances(
@@ -1225,6 +1384,7 @@ class InvoiceDetailView(APIView):
                 invoice=invoice,
                 memo_date=timezone.now().date(),
                 source_type='void_memo',
+                cogs_reversals=cogs_to_reverse(old_item_instances, restocked, moved=moved),
             )
 
         invoice.is_voided = True
@@ -1427,24 +1587,33 @@ class InvoiceImportView(APIView):
             if row_error:
                 continue
 
-            invoice = Invoice(
-                datetime=dt,
-                patient_no=patient,
-                payment_method=payment,
-                discount=row['discount'],
-                cashier=cashier,
-                warehouse=warehouse,
-                tax=row['tax'],
-                additional_charges=row['additional_charges'],
-                grand_total=row['grand_total'],
-            )
-            invoice.invoice_number = inv_no  # preserve original number
-            invoice.save()
+            # One transaction per invoice, so its lines, its stock draw and its
+            # dashboard push (on commit) go together.
+            with transaction.atomic():
+                invoice = Invoice(
+                    datetime=dt,
+                    patient_no=patient,
+                    payment_method=payment,
+                    discount=row['discount'],
+                    cashier=cashier,
+                    # A merged warehouse (Farmasi → Utama) sells from its target.
+                    warehouse=warehouse.resolve() if warehouse else None,
+                    tax=row['tax'],
+                    additional_charges=row['additional_charges'],
+                    grand_total=row['grand_total'],
+                )
+                invoice.invoice_number = inv_no  # preserve original number
+                invoice.save()
 
-            InvoiceItem.objects.bulk_create([
-                InvoiceItem(invoice=invoice, item=item_obj, quantity=qty, price=price)
-                for item_obj, qty, price in resolved_lines
-            ])
+                InvoiceItem.objects.bulk_create([
+                    InvoiceItem(invoice=invoice, item=item_obj, quantity=qty, price=price)
+                    for item_obj, qty, price in resolved_lines
+                ])
+                # A sale moves stock when it is recorded, imported or not. There
+                # is no stock guard here (the file is history, not a till), so a
+                # line the warehouse cannot cover keeps its shortfall and the
+                # journal warns about it.
+                apply_invoice_stock(invoice)
 
             AuditLog.objects.create(
                 performed_by=_actor(request),

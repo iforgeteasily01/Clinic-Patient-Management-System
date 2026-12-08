@@ -14,14 +14,19 @@ dates on which one was taken can be looked at.
 
 What "matches" means here
 -------------------------
-Batches and the GL inventory account (1300000) move together for sales and
-returns: both change when the journal run posts the document. Two documents move
-them at different times, and both are captured so the gap can be explained:
+Every stock document moves the batches when it is saved and the GL inventory
+account (1300000) only when the journal run posts it. The gap is captured in two
+directions so it can be explained:
 
-* a **purchase** creates valued batches when it is saved, but debits 1300000
-  only when the journal run posts it → ``unposted_purchase_value``;
-* a **stock-out** reduces the batches when it is saved, but credits 1300000
-  only when the run posts it → ``unposted_stock_out_value``.
+* value put **into** batches the journal has not debited yet — an unposted
+  **purchase**, a restocked **sales return**, an opname surplus →
+  ``unposted_purchase_value``;
+* value taken **out of** batches the journal has not credited yet — an unposted
+  **stock-out**, a **sale** (since migration 0130 a sale draws its stock on
+  save), an opname shortage → ``unposted_stock_out_value``.
+
+A sale or return saved before 0130 and still unposted has not moved its stock
+either, so it is in neither figure — batches and GL still agree about it.
 
 ``expected GL = GL balance + unposted purchases - unposted stock-outs``, and
 whatever separates that from the batch value is a real discrepancy, shown as
@@ -49,7 +54,9 @@ from ..models import (
     JAKARTA_TZ,
     InventoryBatch,
     InventoryItem,
+    InvoiceItem,
     LedgerEntry,
+    SalesReturnItem,
     StockOutLog,
     StockReconciliation,
     StockSnapshot,
@@ -88,24 +95,44 @@ def _unposted_opname_value(surplus):
     return qs.aggregate(t=Sum('value'))['t'] or ZERO
 
 
+def _unposted_sale_cost():
+    """FIFO cost sales took out of the batches on save that the journal has not
+    booked yet. Voided sales gave their units back, so they are not counted."""
+    return (InvoiceItem.objects
+            .filter(invoice__posting_status='unposted', invoice__is_voided=False,
+                    invoice__stock_moved_at__isnull=False, cogs__gt=0)
+            .aggregate(t=Sum('cogs'))['t'] or ZERO)
+
+
+def _unposted_return_cost():
+    """Cost sales returns put back into the batches on save, not yet journalled."""
+    return (SalesReturnItem.objects
+            .filter(sales_return__posting_status='unposted',
+                    sales_return__is_voided=False,
+                    sales_return__stock_moved_at__isnull=False,
+                    restock=True, cogs_reversed__gt=0)
+            .aggregate(t=Sum('cogs_reversed'))['t'] or ZERO)
+
+
 def unposted_purchase_value():
     """Value put into batches that the journal has not yet debited to 1300000:
-    unposted purchases, plus opname surpluses resolved but not yet journalled."""
+    unposted purchases, restocked sales returns, and opname surpluses resolved
+    but not yet journalled."""
     purchases = (InventoryBatch.objects
                  .filter(purchase_invoice__posting_status='unposted',
                          purchase_invoice__is_voided=False)
                  .aggregate(t=Sum('value'))['t'] or ZERO)
-    return purchases + _unposted_opname_value(surplus=True)
+    return purchases + _unposted_return_cost() + _unposted_opname_value(surplus=True)
 
 
 def unposted_stock_out_value():
     """FIFO cost already taken out of batches but not yet credited to 1300000:
-    stock-outs, plus opname shortages resolved but not yet journalled."""
+    stock-outs, sales, and opname shortages resolved but not yet journalled."""
     outs = (StockOutLog.objects
             .filter(posting_status='unposted', value__gt=0,
                     reason__in=JOURNALABLE_STOCK_REASONS)
             .aggregate(t=Sum('value'))['t'] or ZERO)
-    return outs + _unposted_opname_value(surplus=False)
+    return outs + _unposted_sale_cost() + _unposted_opname_value(surplus=False)
 
 
 def stocked_items_q(item_ids):

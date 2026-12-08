@@ -280,10 +280,15 @@ def build_sales_return_legs(sales_return, *, deduct=True, sim=None):
         Dr  Inventory asset        FIFO cost returned
             Cr  COGS               same
 
-    ``deduct`` mirrors ``build_invoice_legs``: True actually puts the stock back
-    (a real posting cannot know the cost without doing the restock), False runs
-    the numbers for a preview and flags the FIFO-derived legs ``is_estimated``,
-    because stock moves between a preview and its commit.
+    A return saved since migration 0130 put its stock back when it was saved
+    (``sale_stock.apply_return_stock``) and stored each line's restored cost in
+    ``cogs_reversed``; that is booked as is, in preview and commit alike.
+
+    For an older return whose stock has not moved, ``deduct`` mirrors
+    ``build_invoice_legs``: True actually puts the stock back (a real posting
+    cannot know the cost without doing the restock) and stamps the return as
+    moved, False runs the numbers for a preview and flags the FIFO-derived legs
+    ``is_estimated``, because stock moves between a preview and its commit.
 
     Revenue routing goes through the *invoice's* own resolver, so a return
     credits back exactly the account the sale debited — including the
@@ -372,6 +377,7 @@ def build_sales_return_legs(sales_return, *, deduct=True, sim=None):
     inventory_asset = _sysacct(ACC_INVENTORY)
     fallback_cogs = _sysacct(ACC_PRODUCT_COGS)
     warehouse_id = sales_return.warehouse_id or sales_return.invoice.warehouse_id
+    moved = sales_return.stock_moved_at is not None
 
     for it in items:
         if not it.restock or it.item_id is None or it.item.is_service:
@@ -379,7 +385,10 @@ def build_sales_return_legs(sales_return, *, deduct=True, sim=None):
         if not warehouse_id or it.quantity <= 0:
             continue
 
-        if deduct:
+        estimated = False
+        if moved:
+            cogs = it.cogs_reversed
+        elif deduct:
             cogs = _fifo_restock(it.item_id, warehouse_id, it.quantity)
             # Captured now because it cannot be recomputed later - the batches
             # move on. Same reasoning as StockOutLog.value.
@@ -387,6 +396,7 @@ def build_sales_return_legs(sales_return, *, deduct=True, sim=None):
             it.save(update_fields=['cogs_reversed'])
         else:
             cogs = _estimate_restock_cost(it, warehouse_id, sim)
+            estimated = True
 
         cogs = _q(cogs)
         if cogs <= ZERO:
@@ -394,14 +404,22 @@ def build_sales_return_legs(sales_return, *, deduct=True, sim=None):
         if inventory_asset and fallback_cogs:
             legset.add(inventory_asset, 'debit', cogs,
                        f'Retur {rtn_no} - Stok masuk: {it.item.name}',
-                       is_estimated=not deduct)
+                       is_estimated=estimated)
             legset.add(fallback_cogs, 'credit', cogs,
                        f'Retur {rtn_no} - HPP dibalik: {it.item.name}',
-                       is_estimated=not deduct)
+                       is_estimated=estimated)
         else:
             legset.warnings.append(
                 'Akun persediaan/HPP tidak lengkap - HPP retur tidak dijurnal.'
             )
+
+    if deduct and not moved and sales_return.pk:
+        # An older return just restocked here, at posting: it now behaves like
+        # one that restocked on save.
+        from django.utils import timezone
+        sales_return.stock_moved_at = timezone.now()
+        type(sales_return).objects.filter(pk=sales_return.pk).update(
+            stock_moved_at=sales_return.stock_moved_at)
 
     return legset
 

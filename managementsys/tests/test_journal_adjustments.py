@@ -22,7 +22,9 @@ from managementsys.models import (
 )
 from managementsys.services import journal_preview
 
-from .test_journal_preview import _commit, _create_invoice, _preview, _terminal
+from .test_journal_preview import (
+    _as_pre_0130, _commit, _create_invoice, _preview, _terminal,
+)
 
 DAY = datetime.datetime(2026, 7, 1, 10, 0)
 DATE_TO = datetime.date(2026, 7, 31)
@@ -202,23 +204,36 @@ class TestRePreviewCarriesAdjustments:
 
 @pytest.mark.django_db
 class TestStockWarnings:
-    def test_routine_fifo_estimate_is_not_flagged_for_review(
+    def test_stored_sale_cost_is_neither_an_estimate_nor_flagged(
         self, auth_api, stock, gl_accounts,
     ):
+        # The sale drew its stock on save and stored the cost: the preview reads
+        # it, so there is nothing estimated and nothing to review.
         entry = _staged_invoice(auth_api, stock, gl_accounts)
-        assert entry.has_estimate            # still labelled on the line…
-        assert entry.warnings == []          # …but not a problem
+        assert not entry.has_estimate
+        assert entry.warnings == []
         res = auth_api.get(reverse("accounting-journal-preview-entries"),
                            {"only_warnings": "1"})
         assert res.json()["count"] == 0
 
+    def test_routine_fifo_estimate_of_an_old_sale_is_not_flagged_for_review(
+        self, auth_api, stock, gl_accounts,
+    ):
+        invoice = _create_invoice(auth_api, stock, gl_accounts, dt=DAY)
+        _as_pre_0130(invoice, stock)
+        _preview(None, DATE_TO)
+        entry = StagedJournalEntry.objects.get()
+        assert entry.has_estimate            # still labelled on the line…
+        assert entry.warnings == []          # …but not a problem
+
     def test_selling_more_than_is_in_stock_warns(self, auth_api, stock, gl_accounts):
-        # The sale guard refuses this at the till now, so the state can only
-        # arise when stock leaves by another door after the sale was accepted
-        # (or from an invoice that predates the guard). The run must still say so.
+        # The sale guard refuses this at the till, so the state can only arise
+        # from an invoice that predates real-time stock and finds less in the
+        # batches when the run finally draws it. The run must still say so.
         on_hand = int(stock["batch"].quantity_remaining)
-        _create_invoice(auth_api, stock, gl_accounts, dt=DAY,
-                        quantity=on_hand, grand_total=on_hand * 10000)
+        invoice = _create_invoice(auth_api, stock, gl_accounts, dt=DAY,
+                                  quantity=on_hand, grand_total=on_hand * 10000)
+        _as_pre_0130(invoice, stock)
         InventoryBatch.objects.filter(pk=stock["batch"].pk).update(
             quantity_remaining=on_hand - 5)
         _preview(None, DATE_TO)
@@ -227,6 +242,16 @@ class TestStockWarnings:
         shortfall = [w for w in entry.warnings if w.startswith("Stok kurang")]
         assert len(shortfall) == 1
         assert "HPP untuk 5 tidak dijurnal" in shortfall[0]
+
+    def test_a_shortfall_stored_at_the_sale_still_warns(self, auth_api, stock, gl_accounts):
+        # An imported sale has no guard: what the warehouse could not supply is
+        # stored on the line, and the run reports it from there.
+        invoice = _create_invoice(auth_api, stock, gl_accounts, dt=DAY)
+        invoice.items.update(stock_shortfall=Decimal("1"))
+        _preview(None, DATE_TO)
+
+        entry = StagedJournalEntry.objects.get()
+        assert any("HPP untuk 1 tidak dijurnal" in w for w in entry.warnings)
 
     def test_drawing_from_a_zero_value_batch_warns(self, auth_api, stock, gl_accounts):
         InventoryBatch.objects.filter(pk=stock["batch"].pk).update(value=0)

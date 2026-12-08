@@ -28,11 +28,14 @@ guarantee, for two reasons:
      of them up front and refuses the whole batch if any document changed since
      the review. So for deterministic documents — purchases, expenses, transfers
      — "rebuild" and "replay" provably produce the same rows.
-  2. Invoice COGS is *not* deterministic. It falls out of FIFO consumption, and
-     stock moves. Those lines have to be recomputed against real batches at
-     commit time or the posting would be wrong. Rebuilding is the only way to
-     get that right, and doing it uniformly means one code path rather than a
-     replay path plus a recompute path that could drift.
+  2. Invoice and return COGS of documents saved before migration 0130 is *not*
+     deterministic. Their stock has not moved yet, their cost falls out of the
+     FIFO draw the commit makes, and those lines have to be recomputed against
+     real batches at commit time or the posting would be wrong. Rebuilding is
+     the only way to get that right, and doing it uniformly means one code path
+     rather than a replay path plus a recompute path that could drift. (Every
+     sale and return saved since 0130 moved its stock on save and stored its
+     cost, so its COGS is read, never estimated.)
 
 Where a rebuilt amount differs from what was staged, the difference is recorded
 on the staging batch as a variance note and reported back to the operator. Those
@@ -155,6 +158,13 @@ def fingerprint_document(kind, obj) -> str:
         # datetime sits at index 2 to keep this hash byte-identical to the
         # pre-split version, so drafts staged before this change stay valid.
         parts.insert(2, obj.datetime)
+        if obj.stock_moved_at is not None:
+            # A moved invoice books its stored line cost. An edit can give the
+            # units back and draw them again with the lines reading the same,
+            # and a staged entry must then go stale rather than commit the old
+            # cost. Appended only for moved invoices, so hashes of drafts staged
+            # before migration 0130 are unchanged.
+            parts.append(list(obj.items.values_list('id', 'cogs', 'stock_shortfall')))
         return _fingerprint(parts)
     if kind == 'purchase':
         lines = list(obj.items.values_list(
@@ -205,21 +215,12 @@ def fingerprint_document(kind, obj) -> str:
 def _invoice_lines(invoice):
     """Rebuild the (line dicts, items_by_id) pair the invoice builder expects.
 
-    Same shape ``accounting_page._post_invoice_for_run`` assembles — kept here so
-    preview and commit read the invoice identically.
+    ``invoice_page.invoice_line_dicts`` — the same reader the unattended run and
+    the edit memo use, so preview and commit read the invoice identically,
+    stored line cost included.
     """
-    items = list(
-        invoice.items
-        .select_related('item__item_category__revenue_account')
-        .all()
-    )
-    items_by_id = {it.item_id: it.item for it in items if it.item_id}
-    line_dicts = [
-        {'item_id': it.item_id, 'item_name': it.item_name,
-         'quantity': it.quantity, 'price': it.price}
-        for it in items
-    ]
-    return line_dicts, items_by_id
+    from ..views.invoice_page import invoice_line_dicts  # local: views import this module
+    return invoice_line_dicts(invoice)
 
 
 def _purchase_parsed(pinv):
@@ -272,10 +273,11 @@ def build_legs_for(kind, obj, *, deduct, sim=None):
         # Value captured when the stock moved — never an estimate.
         return build_stock_reconciliation_legs(obj, create_accounts=deduct)
     if kind == 'sales_return':
-        # FIFO-dependent in the same way the invoice is, but in the other
-        # direction: the preview estimates what restocking would cost back and
-        # flags those legs, the commit does the restock and posts the real
-        # figure. See services/sales_returns.build_sales_return_legs.
+        # Restocked on save since 0130, with the cost stored — read, never
+        # estimated. An older return still unposted is FIFO-dependent the way an
+        # old invoice is, in the other direction: the preview estimates what
+        # restocking would cost back and flags those legs, the commit does the
+        # restock. See services/sales_returns.build_sales_return_legs.
         from .sales_returns import build_sales_return_legs
         return build_sales_return_legs(obj, deduct=deduct, sim=sim)
     raise ValueError(f'Unknown document kind: {kind}')
@@ -954,9 +956,13 @@ def _variance_notes(staged_entry, legset, entry):
     Only estimated (FIFO-derived) lines can legitimately differ, so anything
     else showing up here is worth reporting loudly rather than swallowing.
     """
-    posted_debit = legset.total_debit
-    posted_credit = legset.total_credit
-    if posted_debit == staged_entry.total_debit and posted_credit == staged_entry.total_credit:
+    # Compared at the cent, the precision the preview was stored at and the
+    # ledger is written at. A sub-cent gap is not a difference anyone can see
+    # (both sides display identically) and must not be reported as one.
+    posted_debit = legset.total_debit.quantize(CENT)
+    posted_credit = legset.total_credit.quantize(CENT)
+    if (posted_debit == staged_entry.total_debit.quantize(CENT)
+            and posted_credit == staged_entry.total_credit.quantize(CENT)):
         return []
     return [{
         'entry_number': entry.entry_number if entry else None,

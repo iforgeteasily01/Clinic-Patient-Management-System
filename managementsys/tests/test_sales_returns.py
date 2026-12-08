@@ -6,9 +6,11 @@ balance and every batch is back where it started. If that ever stops holding,
 partial returns are wrong too — they just fail less visibly.
 
 Phase 2 applies here exactly as it does to invoices: creating a return writes no
-ledger rows and moves no stock. The journal run is what posts it, and the run is
-also where the FIFO restock happens, because the COGS the entry needs cannot be
-known without doing the restock.
+ledger rows; the journal run is what posts it. The stock does not wait for the
+run: restocked units go back into the batches when the return is saved, with the
+cost they restored stored on the line for the run to book. Only a return against
+a sale saved before real-time stock (migration 0130) that has not drawn its own
+stock yet still restocks at posting.
 """
 import datetime
 from decimal import Decimal
@@ -198,33 +200,74 @@ def test_refund_never_goes_negative(auth_api, stock, gl_accounts):
 
 # ── Stock ─────────────────────────────────────────────────────────────────────
 
-def test_creating_a_return_moves_no_stock_until_the_journal_runs(auth_api, sold, stock, gl_accounts):
-    before = _batches()
-    line = sold.items.first()
-
-    auth_api.post(reverse('sales-returns'), {
-        'invoice': sold.pk,
+def _return_two(auth_api, invoice, gl_accounts):
+    line = invoice.items.first()
+    res = auth_api.post(reverse('sales-returns'), {
+        'invoice': invoice.pk,
         'refund_account': gl_accounts['cash'].id,
         'items': [{'invoice_item_id': line.id, 'quantity': 2}],
     }, format='json')
+    assert res.status_code == 201, res.content
+    return SalesReturn.objects.get(pk=res.json()['id'])
 
-    assert _batches() == before
 
-
-def test_the_journal_run_puts_restocked_units_back(auth_api, sold, stock, gl_accounts):
-    line = sold.items.first()
-    auth_api.post(reverse('sales-returns'), {
-        'invoice': sold.pk,
-        'refund_account': gl_accounts['cash'].id,
-        'items': [{'invoice_item_id': line.id, 'quantity': 2}],
-    }, format='json')
-
+def test_creating_a_return_puts_the_units_back_at_once(auth_api, sold, stock, gl_accounts):
     stock['batch'].refresh_from_db()
     before = stock['batch'].quantity_remaining
-    _run_journal(auth_api)
-    stock['batch'].refresh_from_db()
 
+    rtn = _return_two(auth_api, sold, gl_accounts)
+
+    stock['batch'].refresh_from_db()
     assert stock['batch'].quantity_remaining == before + Decimal('2')
+    assert rtn.posting_status == 'unposted' and rtn.stock_moved_at is not None
+    # 2 units at Rp 5.000 each — the cost the run will book.
+    assert rtn.items.get().cogs_reversed == Decimal('10000.00')
+
+
+def test_the_journal_run_books_the_return_without_moving_stock_again(
+        auth_api, sold, stock, gl_accounts):
+    rtn = _return_two(auth_api, sold, gl_accounts)
+    stock['batch'].refresh_from_db()
+    before = stock['batch'].quantity_remaining
+
+    _run_journal(auth_api)
+
+    stock['batch'].refresh_from_db()
+    assert stock['batch'].quantity_remaining == before
+    rtn.refresh_from_db()
+    assert rtn.posting_status == 'posted'
+    restock_leg = rtn.journal_entries.get().lines.get(description__contains='Stok masuk')
+    assert restock_leg.amount == Decimal('10000.00')
+
+
+def test_voiding_an_unposted_return_takes_the_units_out_again(
+        auth_api, sold, stock, gl_accounts):
+    stock['batch'].refresh_from_db()
+    before = stock['batch'].quantity_remaining
+    rtn = _return_two(auth_api, sold, gl_accounts)
+
+    res = auth_api.delete(reverse('sales-return-detail', args=[rtn.pk]))
+    assert res.status_code == 200, res.content
+
+    stock['batch'].refresh_from_db()
+    assert stock['batch'].quantity_remaining == before
+
+
+def test_a_return_against_an_old_undrawn_sale_waits_for_the_journal(
+        auth_api, stock, gl_accounts):
+    # A sale saved before real-time stock that the run has not drawn: its units
+    # are still in the batch, so restocking now would count them twice.
+    from .test_journal_preview import _as_pre_0130
+    invoice = _as_pre_0130(_sell(auth_api, stock, gl_accounts), stock)
+    before = _batches()
+
+    rtn = _return_two(auth_api, invoice, gl_accounts)
+
+    assert _batches() == before
+    assert rtn.stock_moved_at is None
+    _run_journal(auth_api)          # sale draws 4, return gives back 2
+    stock['batch'].refresh_from_db()
+    assert stock['batch'].quantity_remaining == Decimal('98')
 
 
 def test_a_line_marked_unsellable_is_refunded_but_not_restocked(auth_api, sold, stock, gl_accounts):

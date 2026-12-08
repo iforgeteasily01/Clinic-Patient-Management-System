@@ -140,7 +140,8 @@ def _create_visit_invoice(request, active_patient, lines, *, payment_method=None
     InvoiceItem rows and calls the same _post_accounting() used for POS
     invoices, so it posts identically to a POS sale, just later. Service lines
     carry no cost on either path — see build_invoice_legs. An 'excluded'
-    invoice is never picked up at all — see models.EXCLUDED.
+    invoice is never picked up at all — see models.EXCLUDED. Stock, unlike the
+    journal, is settled here and now (services/sale_stock.py).
     """
     # Atomic so the invoice and its lines commit together — the dashboard push
     # (vercel_push.schedule_invoice_push) runs on commit and reads the lines.
@@ -185,6 +186,11 @@ def _create_visit_invoice_rows(request, active_patient, lines, *, payment_method
         )
         for catalog_item, name, price, _treatment in lines
     ])
+    # Visit lines are treatments (services), so nothing is drawn — but the sale
+    # is stamped like every other, and a physical item on a visit would move
+    # now. An excluded invoice never moves stock.
+    from ..services.sale_stock import apply_invoice_stock  # local: views ↔ services
+    apply_invoice_stock(invoice)
 
     # ── CRM refresh ───────────────────────────────────────────────────────
     if active_patient.patient_no_id:

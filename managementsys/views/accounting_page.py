@@ -2043,24 +2043,14 @@ class JournalAdjustmentView(APIView):
 # ── Journal Run (Phase 2 batch posting) ────────────────────────────────────────
 
 def _post_invoice_for_run(invoice):
-    """Rebuild the (item, item_name, quantity, price) lines from the InvoiceItem
-    rows already saved for this invoice and post it via the same
-    _post_accounting used by the (now historic) synchronous create/edit path,
-    with today's real transaction date — no date/source_type override, this is
-    a normal posting, not a memo."""
-    from .invoice_page import _post_accounting  # local import: avoids a cycle at module load
+    """Post an invoice from the lines already saved for it, via the same
+    _post_accounting used by the edit memo, on the invoice's own transaction
+    date — no date/source_type override, this is a normal posting, not a memo.
+    The lines carry the cost each one stored when its stock left the batches
+    (``invoice_line_dicts``), which is what gets booked."""
+    from .invoice_page import _post_accounting, invoice_line_dicts  # local: avoids a cycle
 
-    items = list(
-        invoice.items
-        .select_related('item__item_category__revenue_account')
-        .all()
-    )
-    items_by_id = {it.item_id: it.item for it in items if it.item_id}
-    lines_as_dicts = [
-        {'item_id': it.item_id, 'item_name': it.item_name, 'quantity': it.quantity, 'price': it.price}
-        for it in items
-    ]
-    _post_accounting(invoice, lines_as_dicts, items_by_id)
+    _post_accounting(invoice, *invoice_line_dicts(invoice))
     invoice.posting_status = 'posted'
     invoice.save(update_fields=['posting_status'])
 
@@ -2195,11 +2185,9 @@ def _post_stock_reconciliation_for_run(case):
 def _post_sales_return_for_run(sales_return):
     """Post a sales return and flip it to 'posted'.
 
-    ``build_sales_return_legs(deduct=True)`` is what actually puts the stock
-    back on the shelf — the FIFO cost the COGS reversal needs cannot be known
-    without doing the restock, exactly as the invoice's FIFO deduction cannot be
-    known without doing the deduction. So the physical movement happens here, at
-    posting time, and not when the operator saved the return.
+    A return saved since migration 0130 restocked when it was saved and books
+    the cost it stored. ``build_sales_return_legs(deduct=True)`` restocks here
+    only for an older return whose stock has not moved yet.
     """
     legset = build_sales_return_legs(sales_return, deduct=True)
     write_legs(legset, date=sales_return.datetime.date(),

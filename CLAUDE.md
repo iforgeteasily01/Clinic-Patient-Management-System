@@ -624,12 +624,13 @@ one transaction (REPEATABLE READ when it owns the transaction).
   one instant. Unattended daily capture is `manage.py take_stock_snapshot
   --once-per-day` from a scheduled task (no background worker exists). For a day
   nobody snapshotted, use the backdated view below.
-- **The GL comparison explains two timing gaps and nothing else.** Purchases put
-  valued batches on the shelf before the run debits 1300000
-  (`unposted_purchase_value`); stock-outs reduce batches before the run credits
-  it (`unposted_stock_out_value`). Sales and returns move both together at
-  posting. `unexplained_difference` = batch value − (GL + purchases −
-  stock-outs) is computed on read, not stored.
+- **The GL comparison explains the timing gaps and nothing else.** Purchases
+  and returns put stock on the shelf before the run debits 1300000
+  (`unposted_purchase_value` includes unposted returns' `cogs_reversed`);
+  stock-outs and sales take it off before the run credits it
+  (`unposted_stock_out_value` includes unposted moved sales' `InvoiceItem.cogs`).
+  `unexplained_difference` = batch value − (GL + in − out) is computed on read,
+  not stored.
 - Value uses `inventory_page._batch_value_expr` — the same rule as
   `StockLevelView` — and the GL figure is summed from `LedgerEntry`, not
   `ChartOfAccounts.balance`.
@@ -652,9 +653,9 @@ Stock at 00:00 WIB of any day, *reconstructed* rather than read back:
   2026-11-30 this reproduced the actual value of all 336 item×warehouse groups to
   the rupiah. `uncovered_quantity` (more units than those batches could hold)
   and negative quantities only occur on `history_gap` items.
-- **Dates are document dates**, as on the kartu stok and the ledger. A sale still
-  waiting for the journal run has not moved the batches, so it is reported as
-  `pending_quantity`, not deducted. A production ingredient drawn "from any
+- **Dates are document dates**, as on the kartu stok and the ledger. Only a legacy sale
+  (saved before 0130, not journalled) has not moved the batches; it is reported
+  as `pending_quantity`, not deducted. A production ingredient drawn "from any
   warehouse" is attributed to the item's oldest batch's warehouse.
 - Before the first batch (`first_batch_date`) CPMS held no stock and the figures
   are only the gaps; the response says so (`before_first_batch`).
@@ -677,6 +678,36 @@ Reversible from its `AuditLog` row. Dry-run on the 2026-11-27 prod copy: 25,581
 rows moved, 142 items in the new section (9 from other sections), reverse exact.
 Covered by `tests/test_warehouse_merge.py`.
 
+### Real-time sale stock (migration 0130)
+A sale moves stock **when it is saved**, not when it is journalled — the journal
+runs monthly, opname daily. `services/sale_stock.py`:
+
+- `apply_invoice_stock(invoice)` draws FIFO for each physical line and stores
+  `InvoiceItem.cogs` + `stock_shortfall`, then stamps `Invoice.stock_moved_at`.
+  Called from invoice create and import, billing complete and mark-paid. It
+  skips voided and `excluded` invoices.
+- `Invoice.stock_is_out` = moved **or** posted (a legacy sale drew at posting).
+  Edit and void restock only when it is true. An edit redraws only when the
+  `(item, qty)` signature or the warehouse changed — otherwise the stored cost is
+  carried to the re-created lines (`_carry_line_costs`), so a re-sent PATCH moves
+  nothing. A redraw on a **posted** invoice writes the FIFO-restock / COGS memo
+  legs from the stored cost.
+- Returns: `apply_return_stock` restocks on save when the sale's stock is out
+  and stores `cogs_reversed`; `take_back_return_stock` reverses it on void,
+  posted or not.
+- `build_invoice_legs` / `build_sales_return_legs` book the **stored** cost when
+  `stock_moved_at` is set (not an estimate). A legacy document still draws at
+  commit and is stamped there. The preview fingerprint includes the stored line
+  costs, so an edit between preview and commit is caught.
+- Backlog: `manage.py apply_pending_sale_stock [--apply] [--show N]` moves
+  legacy unposted sales and returns, oldest first, in one transaction (dry run
+  rolls back). It skips unposted `IPOS-*` (run `exclude_ipos_invoices --apply`
+  first), `excluded`, and physical sales with no warehouse; writes one
+  `AuditLog` (`metadata.repair='apply_pending_sale_stock'`).
+
+Tests: `tests/test_realtime_sale_stock.py`; legacy behaviour is pinned through
+the `_as_pre_0130` helper in `tests/test_journal_preview.py`.
+
 ### FIFO Inventory
 `InventoryBatch` tracks stock by batch. Stock-out deducts from oldest batch first (ordered by `input_date`).
 Restock (`_fifo_restock`) refills **newest-first**, so reversing and re-posting the same line can shift COGS
@@ -685,7 +716,8 @@ between batches when an item has batches at differing unit costs. Exact reversal
 ### Invoice Edit = Reverse + Re-post
 `PUT/PATCH /api/invoices/<pk>/` replaces line items wholesale (any `item_id`, quantity, price, discount_pct).
 It reverses everything the original posting did — payment, revenue, FIFO stock, COGS, treatment materials,
-package sales/redemptions — then re-applies it for the new lines. Reversals are written as opposite-side
+package sales/redemptions — then re-applies it for the new lines. Stock moves at once whether or not the
+invoice is posted (see "Real-time sale stock"). Reversals are written as opposite-side
 `LedgerEntry` rows, so both the original and the correction stay in the journal.
 `DELETE` (void) reverses without re-posting.
 
@@ -903,10 +935,11 @@ False: the sale happened.
 
 ### Lifecycle — identical to an invoice
 
-Created `unposted` with **zero ledger rows and no stock movement**. The journal
-run posts it, and the run is also where `_fifo_restock` actually happens: the
-COGS the entry needs cannot be known without doing the restock, exactly as the
-invoice's FIFO cost cannot be known without doing the deduction. Registered as
+Created `unposted` with **zero ledger rows**, but the stock moves at once:
+`apply_return_stock` restocks each restocked line on save and stores
+`cogs_reversed`, which the journal run later books. The exception is a return
+against a legacy sale that has not drawn yet (saved before 0130): it waits and
+restocks at posting, like the sale. Registered as
 the `'sales_return'` kind in `journal_sweep._gather_events`,
 `journal_preview` (fingerprint / `build_legs_for` / `SOURCE_TYPE_BY_KIND` /
 `MODEL_BY_KIND` / `document_label`) and `accounting_page._RUN_POSTERS`.
@@ -938,8 +971,8 @@ revenue.
 
 - **No edit.** Void and re-enter. A return is a physical event; amending one
   means the clinic is unsure what came through the door.
-- **Voiding a posted return** deducts the stock again *and* writes a reversal
-  memo via `reverse_legset(legset_from_entry(...))` — never by rebuilding the
+- **Voiding a return** takes the restocked units out again, posted or not; a
+  posted one also gets a reversal memo via `reverse_legset(legset_from_entry(...))` — never by rebuilding the
   legs, which would re-run FIFO against today's batches.
 - **A redeemed treatment package blocks the line** (`_package_block_reason`),
   mirroring the same refusal in the invoice-edit path.

@@ -7,19 +7,23 @@ Covers the invariants the whole feature rests on:
     JournalEntry headers
   * a source document edited after review blocks the commit rather than posting
     numbers nobody approved
-  * FIFO-derived COGS is flagged as an estimate and recomputed at commit
+  * a sale's COGS is the cost it stored when its stock left the batches on save:
+    read in the preview, never an estimate; only an invoice saved before
+    real-time stock (migration 0130) still has its FIFO cost estimated in the
+    preview and drawn at commit
   * a failed day leaves earlier days posted and is resumable
 """
 import datetime
 from decimal import Decimal
 
 import pytest
+from django.db.models import F
 from django.urls import reverse
 from django.utils import timezone
 
 from managementsys.models import (
-    InventoryBatch, Invoice, JournalDayLog, JournalEntry, JournalStagingBatch, LedgerEntry,
-    StagedJournalEntry,
+    InventoryBatch, Invoice, InvoiceItem, JournalDayLog, JournalEntry, JournalStagingBatch,
+    LedgerEntry, StagedJournalEntry,
 )
 from managementsys.services import journal_preview
 
@@ -38,6 +42,20 @@ def _create_invoice(auth_api, stock, gl_accounts, *, dt=None, quantity=2,
     res = auth_api.post(reverse("invoice-create"), payload, format="json")
     assert res.status_code in (200, 201), res.content
     return Invoice.objects.get(pk=res.json()["id"])
+
+
+def _as_pre_0130(invoice, stock):
+    """Make a just-created invoice look like one saved before real-time stock
+    (migration 0130): its units back in the batch, no stored cost, not marked
+    moved — so the journal run draws it at posting, the old way."""
+    drawn = sum((l.quantity - l.stock_shortfall for l in invoice.items.all()
+                 if l.item_id == stock["item"].id), Decimal("0"))
+    InventoryBatch.objects.filter(pk=stock["batch"].pk).update(
+        quantity_remaining=F("quantity_remaining") + drawn)
+    invoice.items.update(cogs=0, stock_shortfall=0)
+    Invoice.objects.filter(pk=invoice.pk).update(stock_moved_at=None)
+    invoice.refresh_from_db()
+    return invoice
 
 
 def _drain(generator):
@@ -65,6 +83,7 @@ class TestPreviewIsSideEffectFree:
     ):
         invoice = _create_invoice(auth_api, stock, gl_accounts,
                                   dt=datetime.datetime(2026, 7, 1, 10, 0))
+        stock["batch"].refresh_from_db()
         batch_before = stock["batch"].quantity_remaining
 
         events = _preview(None, datetime.date(2026, 7, 31))
@@ -147,11 +166,43 @@ class TestCommitPostsWhatWasReviewed:
         posted = sum(l.amount for l in LedgerEntry.objects.filter(entry_type="debit"))
         assert posted == staged_debit
 
-    def test_commit_consumes_stock_that_the_preview_left_alone(
+    def test_the_sale_moves_stock_and_the_journal_moves_none(
         self, auth_api, stock, gl_accounts
     ):
-        _create_invoice(auth_api, stock, gl_accounts,
-                        dt=datetime.datetime(2026, 7, 1, 10, 0), quantity=2)
+        before = stock["batch"].quantity_remaining
+        invoice = _create_invoice(auth_api, stock, gl_accounts,
+                                  dt=datetime.datetime(2026, 7, 1, 10, 0), quantity=2)
+        stock["batch"].refresh_from_db()
+        assert stock["batch"].quantity_remaining == before - 2   # on save
+        assert invoice.stock_moved_at is not None
+
+        _preview(None, datetime.date(2026, 7, 31))
+        _commit(None, journal_preview.open_draft())
+        stock["batch"].refresh_from_db()
+        assert stock["batch"].quantity_remaining == before - 2   # not again
+
+    def test_the_stored_cost_is_what_the_journal_books(self, auth_api, stock, gl_accounts):
+        invoice = _create_invoice(auth_api, stock, gl_accounts,
+                                  dt=datetime.datetime(2026, 7, 1, 10, 0), quantity=2)
+        stored = invoice.items.get().cogs
+        assert stored == Decimal("2") * stock["batch"].value / stock["batch"].quantity_initial
+        # Revaluing the batch afterwards changes nothing: the cost was fixed
+        # when the units left it.
+        InventoryBatch.objects.filter(pk=stock["batch"].pk).update(value=Decimal("1"))
+
+        _preview(None, datetime.date(2026, 7, 31))
+        entry = StagedJournalEntry.objects.get()
+        assert not entry.has_estimate
+        done = _terminal(_commit(None, journal_preview.open_draft()))
+        assert done["variances"] == []
+        posted = LedgerEntry.objects.get(entry_type="debit", description__contains="COGS")
+        assert posted.amount == stored
+
+    def test_an_old_sale_is_drawn_at_commit_and_stamped(self, auth_api, stock, gl_accounts):
+        invoice = _as_pre_0130(_create_invoice(
+            auth_api, stock, gl_accounts,
+            dt=datetime.datetime(2026, 7, 1, 10, 0), quantity=2), stock)
+        stock["batch"].refresh_from_db()
         before = stock["batch"].quantity_remaining
 
         _preview(None, datetime.date(2026, 7, 31))
@@ -161,12 +212,17 @@ class TestCommitPostsWhatWasReviewed:
         _commit(None, journal_preview.open_draft())
         stock["batch"].refresh_from_db()
         assert stock["batch"].quantity_remaining == before - 2   # commit: consumed
+        # …and from now on it behaves like a new sale: cost stored, stock moved.
+        invoice.refresh_from_db()
+        assert invoice.stock_moved_at is not None
+        posted = LedgerEntry.objects.get(entry_type="debit", description__contains="COGS")
+        assert invoice.items.get().cogs == posted.amount
 
-    def test_cogs_lines_are_flagged_as_estimates_in_the_preview(
+    def test_an_old_sales_cogs_is_flagged_as_an_estimate_in_the_preview(
         self, auth_api, stock, gl_accounts
     ):
-        _create_invoice(auth_api, stock, gl_accounts,
-                        dt=datetime.datetime(2026, 7, 1, 10, 0))
+        _as_pre_0130(_create_invoice(auth_api, stock, gl_accounts,
+                                     dt=datetime.datetime(2026, 7, 1, 10, 0)), stock)
         _preview(None, datetime.date(2026, 7, 31))
 
         entry = StagedJournalEntry.objects.get()
@@ -180,6 +236,64 @@ class TestCommitPostsWhatWasReviewed:
         done = _terminal(_commit(None, journal_preview.open_draft()))
         assert done["type"] == "done"
         assert done["documents_posted"] == 0
+
+
+@pytest.mark.django_db
+class TestSubCentFifoCostIsNotAVariance:
+    """A unit cost that does not divide to the cent must not raise a variance.
+
+    Rp 100.000 for 3 units is 33333.333… a unit. The preview stores 2 decimals;
+    an unrounded figure at commit used to compare unequal and was reported as
+    "berbeda dari pratinjau" with two identical amounts on screen.
+    """
+
+    def _odd_unit_cost(self, stock):
+        InventoryBatch.objects.filter(pk=stock["batch"].pk).update(
+            quantity_initial=Decimal("3"), quantity_remaining=Decimal("3"),
+            value=Decimal("100000"))
+
+    def test_commit_reports_no_variance_and_posts_the_cost_to_the_cent(
+        self, auth_api, stock, gl_accounts
+    ):
+        self._odd_unit_cost(stock)
+        # A pre-0130 sale: its cost is still computed at commit.
+        _as_pre_0130(_create_invoice(auth_api, stock, gl_accounts,
+                                     dt=datetime.datetime(2026, 7, 1, 10, 0), quantity=1,
+                                     price=50000, grand_total=50000), stock)
+        _preview(None, datetime.date(2026, 7, 31))
+        staged_cogs = StagedJournalEntry.objects.get().lines.get(
+            is_estimated=True, entry_type="debit").amount
+        assert staged_cogs == Decimal("33333.33")
+
+        done = _terminal(_commit(None, journal_preview.open_draft()))
+
+        assert done["type"] == "done"
+        assert done["variances"] == []
+        entry = JournalEntry.objects.get()
+        assert entry.total_debit == entry.total_credit
+        posted_cogs = LedgerEntry.objects.get(
+            entry_type="debit", description__contains="COGS").amount
+        assert posted_cogs == staged_cogs
+
+    def test_a_real_cost_change_between_preview_and_commit_is_still_reported(
+        self, auth_api, stock, gl_accounts
+    ):
+        self._odd_unit_cost(stock)
+        # A pre-0130 sale: a new one fixed its cost on save and cannot vary.
+        _as_pre_0130(_create_invoice(auth_api, stock, gl_accounts,
+                                     dt=datetime.datetime(2026, 7, 1, 10, 0), quantity=1,
+                                     price=50000, grand_total=50000), stock)
+        _preview(None, datetime.date(2026, 7, 31))
+        # The batch is revalued after review (a purchase edit, say). The invoice
+        # itself is unchanged, so the commit goes ahead — and must say so.
+        InventoryBatch.objects.filter(pk=stock["batch"].pk).update(value=Decimal("120000"))
+
+        done = _terminal(_commit(None, journal_preview.open_draft()))
+
+        assert done["type"] == "done"
+        assert len(done["variances"]) == 1
+        note = done["variances"][0]
+        assert Decimal(note["posted_debit"]) - Decimal(note["preview_debit"]) == Decimal("6666.67")
 
 
 @pytest.mark.django_db
@@ -207,6 +321,11 @@ class TestPreviewSimulatesFifoAcrossDocuments:
         _create_invoice(auth_api, stock, gl_accounts,
                         dt=datetime.datetime(2026, 7, 2, 10, 0), quantity=on_hand)
         extra.delete()
+        # Both as pre-0130 sales the journal has yet to draw — the only kind
+        # whose preview still simulates FIFO.
+        Invoice.objects.update(stock_moved_at=None)
+        InvoiceItem.objects.update(cogs=0, stock_shortfall=0)
+        InventoryBatch.objects.filter(pk=stock["batch"].pk).update(quantity_remaining=on_hand)
 
         _preview(None, datetime.date(2026, 7, 31))
 

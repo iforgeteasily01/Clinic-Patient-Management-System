@@ -73,8 +73,27 @@ def test_sale_names_the_patient_and_links_the_invoice(manager_api, stock, gl_acc
     assert Decimal(row['quantity_out']) == Decimal('4')
 
 
-def test_a_sale_is_pending_until_the_journal_run_moves_the_stock(manager_api, stock, gl_accounts):
+def test_a_sale_is_applied_the_moment_it_is_saved(manager_api, stock, gl_accounts):
     _sell(manager_api, stock, gl_accounts)
+
+    card = _card(manager_api, stock['item'])
+    sale = next(r for r in card['results'] if r['kind'] == 'sale')
+    assert sale['status'] == 'applied'
+    assert Decimal(sale['balance_after']) == Decimal('96')
+    assert card['totals']['pending_count'] == 0
+
+    _run_journal(manager_api)           # the journal changes nothing here
+
+    card = _card(manager_api, stock['item'])
+    sale = next(r for r in card['results'] if r['kind'] == 'sale')
+    assert sale['status'] == 'applied'
+    assert Decimal(sale['balance_after']) == Decimal('96')
+
+
+def test_an_old_sale_is_pending_until_the_journal_run_moves_the_stock(
+        manager_api, stock, gl_accounts):
+    from .test_journal_preview import _as_pre_0130
+    _as_pre_0130(_sell(manager_api, stock, gl_accounts), stock)
 
     card = _card(manager_api, stock['item'])
     sale = next(r for r in card['results'] if r['kind'] == 'sale')

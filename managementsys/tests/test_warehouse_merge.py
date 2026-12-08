@@ -16,7 +16,7 @@ from managementsys.models import (
 from managementsys.services.stock_reconciliation import free_quantity
 
 from .factories import InventoryBatchFactory, InventoryItemFactory, WarehouseFactory
-from .test_journal_preview import _create_invoice
+from .test_journal_preview import _as_pre_0130, _create_invoice
 
 pytestmark = pytest.mark.django_db
 mig = importlib.import_module('managementsys.migrations.0129_merge_farmasi_into_utama')
@@ -56,7 +56,7 @@ def test_stock_and_documents_move_to_utama(auth_api, two, gl_accounts):
     session.refresh_from_db()
     assert sale.warehouse_id == u.id and session.warehouse_id == u.id
     assert StockOpnameItem.objects.get(session=session).warehouse_id == u.id
-    # Utama now sells both rooms' stock, less the pending sale.
+    # Utama now sells both rooms' stock; the sale's unit left when it was made.
     assert free_quantity(two['shared'].id, u.id) == Decimal('11')
     f.refresh_from_db()
     assert f.is_active is False and f.merged_into_id == u.id
@@ -75,7 +75,11 @@ def test_farmasi_items_get_their_own_opname_section(two):
 
 def test_unposted_ipos_and_snapshots_stay_on_farmasi(auth_api, two, gl_accounts):
     f = two['farmasi']
-    ipos = _create_invoice(auth_api, {'warehouse': f, 'item': two['only_f']}, gl_accounts, quantity=1, grand_total=10000)
+    stock = {'warehouse': f, 'item': two['only_f'],
+             'batch': InventoryBatch.objects.get(item=two['only_f'], warehouse=f)}
+    ipos = _create_invoice(auth_api, stock, gl_accounts, quantity=1, grand_total=10000)
+    # iPos history never drew CPMS stock: it waits as a pending (undrawn) sale.
+    ipos = _as_pre_0130(ipos, stock)
     Invoice.objects.filter(pk=ipos.pk).update(invoice_number='IPOS-0001')
     snap = StockSnapshot.objects.create(snapshot_date='2026-12-01', taken_at='2026-12-01T00:00Z')
     line = StockSnapshotLine.objects.create(snapshot=snap, warehouse=f, item_code='B-FARM',
