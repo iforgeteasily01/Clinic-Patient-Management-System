@@ -792,6 +792,9 @@ class InvoiceUpdateSerializer(serializers.Serializer):
     tax                = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
     additional_charges = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
     grand_total        = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
+    # The till's "Keterangan". Absent = unchanged; blank clears it. Edits from
+    # Medya-Cashier send it, so a note fixed on the till reaches the server.
+    notes              = serializers.CharField(required=False, allow_blank=True, max_length=500, trim_whitespace=True)
     items              = InvoiceItemInputSerializer(many=True, required=False)
     # Present = replace the split rows wholesale (an empty list clears them and
     # returns the invoice to a single-method payment). Absent = leave as they are.
@@ -806,17 +809,22 @@ class InvoiceUpdateSerializer(serializers.Serializer):
 class InvoiceItemReadSerializer(serializers.ModelSerializer):
     item_code    = serializers.SerializerMethodField()
     item_name    = serializers.SerializerMethodField()
+    # The item's small unit, for receipts (a reprint shows "2 btl" like the till did).
+    unit         = serializers.SerializerMethodField()
     discount_pct = serializers.DecimalField(max_digits=5, decimal_places=2, read_only=True)
 
     def get_item_code(self, obj):
         return obj.item.code if obj.item_id else ''
+
+    def get_unit(self, obj):
+        return (obj.item.unit_small or '') if obj.item_id else ''
 
     def get_item_name(self, obj):
         return obj.item.name if obj.item_id else obj.item_name
 
     class Meta:
         model = InvoiceItem
-        fields = ['id', 'item_id', 'item_code', 'item_name', 'quantity', 'price', 'discount_pct']
+        fields = ['id', 'item_id', 'item_code', 'item_name', 'unit', 'quantity', 'price', 'discount_pct']
 
 
 class InvoicePaymentReadSerializer(serializers.ModelSerializer):

@@ -897,7 +897,8 @@ class InvoiceListView(APIView):
             qs = qs.filter(
                 Q(invoice_number__icontains=q) |
                 Q(patient_no__name__icontains=q) |
-                Q(patient_no__patient_no__icontains=q)
+                Q(patient_no__patient_no__icontains=q) |
+                Q(notes__icontains=q)
             )
         if method := request.GET.get('payment_method', '').strip():
             qs = qs.filter(payment_method_id=method)
@@ -1145,6 +1146,11 @@ class InvoiceDetailView(APIView):
             if field in data:
                 setattr(invoice, field, data[field])
                 changes.append(field)
+
+        # Free text, no accounting effect — logged only when it actually changed.
+        if 'notes' in data and data['notes'] != (invoice.notes or ''):
+            invoice.notes = data['notes']
+            changes.append('notes')
 
         # ── Patient ───────────────────────────────────────────────────────────
 

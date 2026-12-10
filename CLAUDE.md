@@ -721,6 +721,12 @@ invoice is posted (see "Real-time sale stock"). Reversals are written as opposit
 `LedgerEntry` rows, so both the original and the correction stay in the journal.
 `DELETE` (void) reverses without re-posting.
 
+`notes` (the till's *Keterangan*, ≤500 chars, trimmed) is accepted on edit too: absent leaves it
+alone, blank clears it, and it has no accounting effect — a notes-only PATCH rebuilds no lines and
+moves no stock. Until 2026-12-10 the update serializer had no `notes` field, so a note corrected on
+the till was silently dropped. `GET /api/invoices/?q=` also matches `notes`.
+Covered by `tests/test_invoice_notes.py`.
+
 Two constraints worth knowing:
 - An edit is **refused** (400) when a treatment package sold by the invoice has been redeemed on a *different*
   invoice — reversing the sale would cascade-delete that redemption.
