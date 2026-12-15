@@ -37,13 +37,17 @@ ALLOWED_ORDERINGS = {
 def refresh_crm_profile(patient):
     agg = Invoice.objects.filter(patient_no=patient, is_voided=False).aggregate(
         total_spend=Sum('grand_total'),
-        total_visits=Count('id'),
-        last_visit=Max('datetime'),
     )
+    # A visit is any invoice the patient is on — including a shared bill
+    # someone else paid. Spend stays with the payer: the money was theirs.
+    visits = Invoice.objects.filter(
+        pk__in=Invoice.objects.filter(Invoice.for_patient(patient)).values('pk'),
+        is_voided=False,
+    ).aggregate(total_visits=Count('id'), last_visit=Max('datetime'))
 
     total_spend = agg['total_spend'] or Decimal('0')
-    total_visits = agg['total_visits'] or 0
-    last_visit_date = agg['last_visit'].date() if agg['last_visit'] else None
+    total_visits = visits['total_visits'] or 0
+    last_visit_date = visits['last_visit'].date() if visits['last_visit'] else None
 
     refunded = SalesReturn.objects.filter(
         invoice__patient_no=patient,

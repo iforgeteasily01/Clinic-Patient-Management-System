@@ -1,4 +1,4 @@
-from django.db.models.signals import post_save, pre_delete
+from django.db.models.signals import post_delete, post_save, pre_delete
 from django.dispatch import receiver
 
 from .models import ActivePatient, Invoice, PatientNote, TreatmentSession
@@ -12,6 +12,14 @@ def on_active_patient_deleted(sender, instance, **kwargs):
     PatientNote.objects.filter(
         active_patient_id=instance.pk, patient_no__isnull=True,
     ).delete()
+
+
+@receiver(post_delete, sender=ActivePatient)
+def on_active_patient_closed(sender, instance, **kwargs):
+    # A visit closes by being deleted. Record why and tell the dashboard, or a
+    # dismissed patient stays "in treatment" there — services/visit_closure.py.
+    from .services.visit_closure import record_closure
+    record_closure(instance)
 
 
 @receiver(post_save, sender=ActivePatient)

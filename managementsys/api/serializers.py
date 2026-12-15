@@ -770,10 +770,21 @@ class InvoiceCreateSerializer(serializers.Serializer):
     grand_total        = serializers.DecimalField(max_digits=14, decimal_places=2)
     notes              = serializers.CharField(required=False, allow_blank=True, default='')
     promotion_code     = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    # Medya-Cashier's own number for the sale (INV/DDMMYYYY/###). Stored, never
+    # used as the invoice number; it is how a sale sent twice is recognised.
+    till_invoice_number = serializers.CharField(required=False, allow_blank=True, allow_null=True,
+                                                max_length=30, default='')
     items              = InvoiceItemInputSerializer(many=True)
     # Split payment. Omit for the ordinary one-method invoice — payment_method_id
     # / payment_account_id above still describe it on their own.
     payments           = InvoicePaymentInputSerializer(many=True, required=False)
+    # Queue visits this invoice pays for — one, or several on a shared bill.
+    # Each is closed in the same transaction, and every patient on them other
+    # than the payer is linked to the invoice (InvoicePatient). Omit to leave
+    # the queue alone (older tills clear it with DELETE ?skip_invoice=1).
+    active_patient_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), required=False, allow_empty=True,
+    )
 
     def validate_items(self, value):
         if not value:
@@ -855,6 +866,9 @@ class InvoiceReadSerializer(serializers.ModelSerializer):
     payment_account_name  = serializers.SerializerMethodField()
     payment_account_no    = serializers.SerializerMethodField()
     voided_by_name        = serializers.CharField(source='voided_by.display_name', read_only=True, allow_null=True)
+    # A shared bill: the other patients it paid for, besides the payer
+    # (patient_no_id). Empty on an ordinary invoice.
+    shared_patients       = serializers.SerializerMethodField()
 
     class Meta:
         model = Invoice
@@ -868,12 +882,18 @@ class InvoiceReadSerializer(serializers.ModelSerializer):
             'warehouse_id', 'warehouse_name',
             'is_voided', 'voided_at', 'voided_by_name',
             # 'excluded' marks a sale booked by hand and kept out of the journal.
-            'posting_status', 'notes',
-            'items', 'payments',
+            'posting_status', 'notes', 'till_invoice_number',
+            'items', 'payments', 'shared_patients',
         ]
 
     def get_patient_name(self, obj):
         return obj.patient_no.name if obj.patient_no_id else None
+
+    def get_shared_patients(self, obj):
+        return [
+            {'patient_no': link.patient_id, 'name': link.patient.name}
+            for link in obj.shared_patient_links.all()
+        ]
 
     def get_cashier_name(self, obj):
         return obj.cashier.display_name if obj.cashier_id else None

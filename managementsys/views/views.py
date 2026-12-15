@@ -130,6 +130,10 @@ from .hr_attendance_page import (
 from .hr_performance_page import StaffPerformanceView, StaffPerformanceDailyView
 from .tickets_page import IssueTicketListCreateView, IssueTicketDetailView, IssueTicketImageUploadView
 from .pos_items_page import PosItemLookupView
+from .problem_transactions_page import (
+    ProblemTransactionListView, ProblemTransactionStatusView, ProblemTransactionDetailView,
+    ProblemTransactionResolveView, ProblemTransactionLinkView, ProblemTransactionRejectView,
+)
 from .stock_opname_page import (
     StockOpnameSessionListCreateView,
     StockOpnameSessionDetailView,

@@ -566,6 +566,45 @@ the 2026-12-02 19:14 prod dump: 21 repaired, rerun no-op, reverse + re-apply cle
 independent re-pair found 77/77 lines matching. Covered by
 `tests/test_pos_item_id_repair_0126.py` (guards via synthetic rows).
 
+### Transaksi Bermasalah (`ProblemTransaction`, migration 0133)
+`services/problem_transactions.py` (rules) + `views/problem_transactions_page.py` (role gate,
+branch scope, JSON). Medya-Cashier uploads a sale it cannot send. It is stored verbatim
+(`payload` = header + lines with code/name + tenders, `till_problems` = the till's
+diagnosis) and is **not a sale** until resolved: no ledger, stock, CRM or dashboard.
+`(till_machine, till_invoice_number)` is unique. Re-upload refreshes an open entry. A
+settled entry is returned unchanged, so the till can mark it handed over either way.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET/POST | `/api/problem-transactions/` | List (`status` open/resolved/rejected/all, `q`, `page`, + `counts`) / upload |
+| GET | `/api/problem-transactions/status/` | Till read-back: `machine` + comma-separated `numbers` |
+| GET | `/api/problem-transactions/<pk>/` | Entry + `diagnose()` (draft with codes resolved, problems) + duplicate candidates |
+| POST | `.../<pk>/resolve/` | `{invoice, confirm_not_duplicate, note}` → `create_invoice` |
+| POST | `.../<pk>/link/` \| `.../<pk>/reject/` | Already on the server (`invoice_id`) / not a sale (`reason` required) |
+
+Roles: `superuser`, `manager`, `cashier` (`UPLOAD_ROLES`).
+
+- **Resolve uses the create path itself.** `InvoiceCreateView.post` is now a thin
+  wrapper over `invoice_page.create_invoice(request, payload, branch=…)`. Resolve calls
+  it inside one transaction with the entry `FOR UPDATE`, so two people cannot both book
+  it. It forces `datetime` = the sale's moment, `till_invoice_number`, the till's cashier
+  and the entry's branch, and drops `active_patient_ids`. A line with neither `item_id`
+  nor `treatment_id` is refused. Otherwise the create endpoint would accept it as free
+  text.
+- **Duplicates** (`duplicate_candidates`, `DUPLICATE_WINDOW` = 5 min). A candidate is a
+  non-voided invoice with the same `Invoice.till_invoice_number`, **or** one within the
+  window with the same patient (case-insensitive) or grand total. Same number **and**
+  within the window means `same_sale`: 409 even when confirmed, and the entry must be
+  linked. Any other candidate returns 409 `needs_confirmation` until
+  `confirm_not_duplicate`. Time alone is deliberately not a match (on 2026-12-15, 648 of
+  757 sales had a neighbour within 5 min). Two tills number their days independently, so
+  the number alone is not proof either.
+- `Invoice.till_invoice_number` (indexed, not unique) is set by `create_invoice` from
+  the payload. Medya-Cashier sends it from 1.0.35. Link stamps it on the linked invoice
+  if blank.
+
+Tests: `tests/test_problem_transactions.py`.
+
 ### Till item lookup (`GET /api/pos/items/`)
 `views/pos_items_page.py`. `?warehouse_id=&code=` (exact, case-insensitive) | `&search=`
 (code/name, ≤50, exact code first) | neither (whole active catalogue). Active items only.
@@ -821,6 +860,11 @@ dashboard and the Medya mobile app's Dashboard/Transactions screens:
 - `TreatmentSession` created → `in_treatment`
 - `Invoice` created **or edited** → `invoice_completed` (same `invoice_number`; the dashboard keeps the newest)
 - `Invoice` voided → `invoice_voided` (the dashboard drops the sale)
+- `ActivePatient` deleted → `visit_closed` (`close:ap:<id>`, with `reason`), from the
+  `VisitClosure` row the `post_delete` signal writes — see root CLAUDE.md, "Shared bills
+  and visit closures". `checkin` / `in_treatment` carry `active_patient_id` so the
+  dashboard can match the close to the visit; `invoice_completed` carries `patient_nos`
+  (payer + shared-bill patients).
 
 Config is `CPMS_VERCEL_URL` + `CPMS_INGEST_SECRET` — the same pair tickets and the
 reservation poller use. (`VERCEL_INGEST_SECRET` is still read as a fallback; until
@@ -844,14 +888,23 @@ and key (`cpms-dashboard-api/lib/events.js`). That is what makes re-sending a da
 **Re-sending a day:** `/settings/vercel-sync` (superuser) → `GET/POST /api/admin/vercel-sync/`
 (`{date}`, default today in Jakarta, at most 40 days back), driven by
 `services/vercel_sync.py`. It rebuilds the day's invoices, voids (dated that day, or of a sale
-dated that day) and treatment starts, sends them in chunks of 25 to `/api/sync`, and shows the
-clinic's figures beside the dashboard's. **Check-ins of closed visits cannot be rebuilt** —
-`ActivePatient` is deleted on close — so only open visits are re-sent; the page says so.
+dated that day), treatment starts and visit closures, sends them in chunks of 25 to `/api/sync`,
+and shows the clinic's figures beside the dashboard's. Check-ins of closed visits are rebuilt
+from their `VisitClosure`; only visits closed **before migration 0132** left nothing to rebuild
+from, and the page says so.
 Every POST writes an `AuditLog` row (`action='SYNC'`). Covered by `tests/test_vercel_sync.py`.
 
 ---
 
 ## Online Reservations
+
+> **Paused 2026-12-15.** The Vercel side (`reserve.html`, `admin.html` and the
+> `reservations`, `reservation-sync`, `form-token`, `services`, `settings`,
+> `closed-periods` functions) was removed to stay under the Hobby plan's
+> 12-function limit; restore it from `cpms-dashboard-api` git history. Its tables
+> are kept. `start-servers.bat` no longer opens the poller window. Everything on
+> this side — models, the `/reservations` inbox, `poll_reservations` — is
+> untouched; *Sync now* will report the link as down until it returns.
 
 Bookings made on the public web form (`cpms-dashboard-api/public/reserve.html`)
 become ordinary `Appointment` rows in the clinic's own database.

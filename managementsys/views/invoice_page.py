@@ -32,7 +32,14 @@ from ..services.journal_engine import CENT, LegSet, _apply_balance, _le, _post_l
 from .crm_page import refresh_crm_profile
 from .inventory_page import _fifo_deduct
 from .promotion_page import validate_promotion
+from ..services.visit_closure import lock_visits, parse_visit_ids, settle_visits
 from ..vercel_push import schedule_invoice_push, schedule_invoice_void_push
+
+# What InvoiceReadSerializer reads, in one place so no reader misses one.
+INVOICE_READ_PREFETCH = (
+    'items__item', 'payments__payment_method', 'payments__payment_account',
+    'shared_patient_links__patient',
+)
 
 logger = logging.getLogger(__name__)
 
@@ -646,237 +653,284 @@ class InvoiceCreateView(APIView):
 
     @transaction.atomic
     def post(self, request):
-        serializer = InvoiceCreateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return create_invoice(request, request.data)
 
-        data = serializer.validated_data
 
-        # ── Resolve FKs ───────────────────────────────────────────────────────
+_BRANCH_FROM_REQUEST = object()
 
-        patient = None
-        if data.get('patient_no'):
-            try:
-                patient = Patient.objects.get(patient_no=data['patient_no'])
-            except Patient.DoesNotExist:
-                return Response(
-                    {'patient_no': 'Patient not found.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
 
-        cashier = None
-        if data.get('cashier_id'):
-            try:
-                cashier = AppUser.objects.get(id=data['cashier_id'])
-            except AppUser.DoesNotExist:
-                return Response(
-                    {'cashier_id': 'Cashier not found.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+def create_invoice(request, payload, *, branch=_BRANCH_FROM_REQUEST, stock_guard=True):
+    """Create one sale from an invoice-create payload; returns the Response.
 
-        warehouse = None
-        if data.get('warehouse_id'):
-            try:
-                # A merged warehouse (Farmasi → Utama) sells from its target.
-                warehouse = Warehouse.objects.get(id=data['warehouse_id']).resolve()
-            except Warehouse.DoesNotExist:
-                return Response(
-                    {'warehouse_id': 'Warehouse not found.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+    The body of ``POST /api/invoices/create/``, kept callable so the
+    Transaksi Bermasalah resolve path creates its invoice through exactly the
+    same rules (patient, items, stock guard, split payment, packages, visits,
+    promotion, CRM). Must run inside a transaction: every refusal is returned
+    before anything is written, and everything after is one unit.
+    ``branch`` overrides the till's locked branch.
 
-        payment_method_obj = None
-        if data.get('payment_method_id'):
-            try:
-                payment_method_obj = PaymentMethod.objects.get(
-                    id=data['payment_method_id'],
-                    is_active=True,
-                )
-            except PaymentMethod.DoesNotExist:
-                return Response(
-                    {'payment_method_id': 'Payment method not found.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+    ``stock_guard=False`` records a sale that already happened elsewhere
+    (``reconcile_ipos_sales``): the units are drawn as far as they go and the
+    rest is stored as ``stock_shortfall`` instead of refusing the sale. No
+    endpoint passes it.
+    """
+    serializer = InvoiceCreateSerializer(data=payload)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        # ── Payment account (design doc §3) ────────────────────────────────────
-        payment_account_obj = None
-        payment_account_id = data.get('payment_account_id')
-        if payment_account_id is not None:
-            if payment_account_id not in cash_bank_account_ids():
-                return Response(
-                    {'payment_account_id': ['Not a cash/bank account.']},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            try:
-                payment_account_obj = ChartOfAccounts.objects.get(pk=payment_account_id)
-            except ChartOfAccounts.DoesNotExist:
-                return Response(
-                    {'payment_account_id': ['Not a cash/bank account.']},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-        elif payment_method_obj is not None:
-            # A caller that only sends payment_method_id (Medya-Cashier POS,
-            # still legacy) still gets payment_account resolved from it, so a
-            # freshly created invoice is never write-only-legacy.
-            payment_account_obj = payment_method_obj.linked_account
+    data = serializer.validated_data
 
-        # ── Split payment (optional) ──────────────────────────────────────────
+    # ── Resolve FKs ───────────────────────────────────────────────────────
+
+    patient = None
+    if data.get('patient_no'):
         try:
-            tenders = _resolve_payment_splits(data.get('payments'), data['grand_total'])
-        except PaymentSplitError as exc:
-            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
-
-        # Only a genuine split is stored as rows; see _resolve_payment_splits.
-        split_rows = tenders if len(tenders) > 1 else []
-
-        if tenders:
-            # The invoice-level fields keep describing the first tender, so
-            # every existing reader (list filters, export, receipt, Vercel push)
-            # still sees a payment method. The split rows carry the rest.
-            first = tenders[0]
-            payment_method_obj  = payment_method_obj or first.payment_method
-            payment_account_obj = payment_account_obj or first.payment_account
-
-        # ── Link treatment lines the client sent unlinked ─────────────────────
-        # Must run before item_ids is collected: a line linked here has to be
-        # validated, stock-checked and material-consumed like any other.
-        resolve_line_item_ids(data['items'])
-
-        # ── Validate all inventory items exist before writing anything ────────
-
-        item_ids = [i['item_id'] for i in data['items'] if i.get('item_id')]
-        items_by_id = {
-            obj.id: obj
-            for obj in InventoryItem.objects.filter(id__in=item_ids).select_related(
-                'item_category__revenue_account',
-            ).prefetch_related('treatment')
-        }
-        missing = [iid for iid in item_ids if iid not in items_by_id]
-        if missing:
+            patient = Patient.objects.get(patient_no=data['patient_no'])
+        except Patient.DoesNotExist:
             return Response(
-                {'items': f"Item IDs not found: {missing}"},
+                {'patient_no': 'Patient not found.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ── Stock must exist ──────────────────────────────────────────────────
-        # A physical product is sold from a named warehouse that has the units
-        # free — on hand, minus any pre-0130 sale still waiting for the journal
-        # run to draw it, minus open opname shortages. Without a
-        # warehouse the sale could never draw stock or post its COGS (8.5k lines
-        # did exactly that before this check). Locks the batch rows, so two tills
-        # selling the last unit serialise here.
-        stock_errors = sale_stock_errors(data['items'], items_by_id,
-                                         warehouse.id if warehouse else None)
-        if stock_errors:
-            return Response({'error': ' '.join(stock_errors), 'stock': stock_errors},
-                            status=status.HTTP_400_BAD_REQUEST)
-
-        # ── Create Invoice ────────────────────────────────────────────────────
-
-        invoice = Invoice.objects.create(
-            datetime=data.get('datetime') or timezone.now(),
-            patient_no=patient,
-            payment_method=payment_method_obj,
-            payment_account=payment_account_obj,
-            discount=data['discount'],
-            cashier=cashier,
-            warehouse=warehouse,
-            tax=data['tax'],
-            additional_charges=data['additional_charges'],
-            grand_total=data['grand_total'],
-            notes=data.get('notes', ''),
-            promotion_code=(data.get('promotion_code') or '').strip(),
-            # POS is a locked module: the sale is booked where the till is,
-            # whatever branch the client has selected elsewhere in the app.
-            branch=write_branch(request, locked=True),
-        )
-
-        # ── Create InvoiceItems ───────────────────────────────────────────────
-
-        InvoiceItem.objects.bulk_create([
-            InvoiceItem(
-                invoice=invoice,
-                item=items_by_id[i['item_id']] if i.get('item_id') else None,
-                item_name=i.get('item_name', '') if not i.get('item_id') else '',
-                quantity=i['quantity'],
-                price=i['price'],
-                discount_pct=i.get('discount_pct', 0),
-            )
-            for i in data['items']
-        ])
-
-        # ── Split payment rows ────────────────────────────────────────────────
-
-        if split_rows:
-            for row in split_rows:
-                row.invoice = invoice
-            InvoicePayment.objects.bulk_create(split_rows)
-
-        # ── Stock: out of the batches now ─────────────────────────────────────
-        # Real time, in this transaction: the guard above locked the batch rows,
-        # so the units it found free are the units taken here. Each line keeps
-        # its FIFO cost for the journal. See services/sale_stock.py.
-        apply_invoice_stock(invoice)
-
-        # ── Accounting ────────────────────────────────────────────────────────
-        # Phase 2: journal posting is deferred. A brand-new invoice always
-        # starts posting_status='unposted' (the model default) and carries
-        # zero LedgerEntry rows until POST /api/accounting/journal/run/ sweeps
-        # its transaction date — see managementsys/services/journal_engine.py.
-        # Only the ledger waits; the stock has already moved.
-
-        # ── Treatment Packages: sales + redemptions ───────────────────────────
-        # Sale: any line whose item is a TreatmentPackage.catalog_item creates
-        #   one PatientPackage per quantity (rounded down).
-        # Redemption: any line with redeem_patient_package_id consumes one
-        #   session from that PatientPackage for the given treatment.
-        _handle_packages(invoice, patient, data['items'], items_by_id)
-
-        AuditLog.objects.create(
-            performed_by=_actor(request),
-            action='CREATE',
-            entity_type='Invoice',
-            entity_id=str(invoice.id),
-            description=f'Invoice {invoice.invoice_number} created, {len(data["items"])} item(s), total {invoice.grand_total}',
-        )
-
-        # ── Promotion ─────────────────────────────────────────────────────────
-
-        promotion_code = (request.data.get('promotion_code') or '').strip()
-        if promotion_code:
-            promo, discount_amount, error = validate_promotion(
-                promotion_code, patient, data['grand_total']
-            )
-            if promo:
-                PromotionUsage.objects.create(
-                    promotion=promo,
-                    patient_no=patient,
-                    invoice=invoice,
-                    discount_applied=discount_amount,
-                )
-                invoice.promotion = promo
-                invoice.save(update_fields=['promotion'])
-            else:
-                logger.warning(
-                    'Promotion code %r skipped on invoice %s: %s',
-                    promotion_code, invoice.invoice_number, error,
-                )
-
-        # ── CRM refresh ───────────────────────────────────────────────────────
-
-        if patient is not None:
-            refresh_crm_profile(patient)
-
-        invoice = (
-            Invoice.objects
-            .select_related('patient_no', 'cashier', 'warehouse', 'payment_method', 'payment_account')
-            .prefetch_related('items__item', 'payments__payment_method', 'payments__payment_account')
-            .get(pk=invoice.pk)
-        )
+    # ── Queue visits this bill settles (shared bill) ──────────────────────
+    # Checked and locked before anything is written: a visit someone else
+    # closed meanwhile refuses the sale rather than billing a visit that is
+    # gone. See services/visit_closure.py.
+    visits, missing_visits = lock_visits(parse_visit_ids(data.get('active_patient_ids')))
+    if missing_visits:
         return Response(
-            InvoiceReadSerializer(invoice).data,
-            status=status.HTTP_201_CREATED,
+            {'active_patient_ids': (
+                'Kunjungan sudah ditutup atau tidak ditemukan: '
+                + ', '.join(str(i) for i in missing_visits)
+                + '. Muat ulang antrean kasir.'
+            )},
+            status=status.HTTP_400_BAD_REQUEST,
         )
+
+    cashier = None
+    if data.get('cashier_id'):
+        try:
+            cashier = AppUser.objects.get(id=data['cashier_id'])
+        except AppUser.DoesNotExist:
+            return Response(
+                {'cashier_id': 'Cashier not found.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    warehouse = None
+    if data.get('warehouse_id'):
+        try:
+            # A merged warehouse (Farmasi → Utama) sells from its target.
+            warehouse = Warehouse.objects.get(id=data['warehouse_id']).resolve()
+        except Warehouse.DoesNotExist:
+            return Response(
+                {'warehouse_id': 'Warehouse not found.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    payment_method_obj = None
+    if data.get('payment_method_id'):
+        try:
+            payment_method_obj = PaymentMethod.objects.get(
+                id=data['payment_method_id'],
+                is_active=True,
+            )
+        except PaymentMethod.DoesNotExist:
+            return Response(
+                {'payment_method_id': 'Payment method not found.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    # ── Payment account (design doc §3) ────────────────────────────────────
+    payment_account_obj = None
+    payment_account_id = data.get('payment_account_id')
+    if payment_account_id is not None:
+        if payment_account_id not in cash_bank_account_ids():
+            return Response(
+                {'payment_account_id': ['Not a cash/bank account.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            payment_account_obj = ChartOfAccounts.objects.get(pk=payment_account_id)
+        except ChartOfAccounts.DoesNotExist:
+            return Response(
+                {'payment_account_id': ['Not a cash/bank account.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+    elif payment_method_obj is not None:
+        # A caller that only sends payment_method_id (Medya-Cashier POS,
+        # still legacy) still gets payment_account resolved from it, so a
+        # freshly created invoice is never write-only-legacy.
+        payment_account_obj = payment_method_obj.linked_account
+
+    # ── Split payment (optional) ──────────────────────────────────────────
+    try:
+        tenders = _resolve_payment_splits(data.get('payments'), data['grand_total'])
+    except PaymentSplitError as exc:
+        return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+
+    # Only a genuine split is stored as rows; see _resolve_payment_splits.
+    split_rows = tenders if len(tenders) > 1 else []
+
+    if tenders:
+        # The invoice-level fields keep describing the first tender, so
+        # every existing reader (list filters, export, receipt, Vercel push)
+        # still sees a payment method. The split rows carry the rest.
+        first = tenders[0]
+        payment_method_obj  = payment_method_obj or first.payment_method
+        payment_account_obj = payment_account_obj or first.payment_account
+
+    # ── Link treatment lines the client sent unlinked ─────────────────────
+    # Must run before item_ids is collected: a line linked here has to be
+    # validated, stock-checked and material-consumed like any other.
+    resolve_line_item_ids(data['items'])
+
+    # ── Validate all inventory items exist before writing anything ────────
+
+    item_ids = [i['item_id'] for i in data['items'] if i.get('item_id')]
+    items_by_id = {
+        obj.id: obj
+        for obj in InventoryItem.objects.filter(id__in=item_ids).select_related(
+            'item_category__revenue_account',
+        ).prefetch_related('treatment')
+    }
+    missing = [iid for iid in item_ids if iid not in items_by_id]
+    if missing:
+        return Response(
+            {'items': f"Item IDs not found: {missing}"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    # ── Stock must exist ──────────────────────────────────────────────────
+    # A physical product is sold from a named warehouse that has the units
+    # free — on hand, minus any pre-0130 sale still waiting for the journal
+    # run to draw it, minus open opname shortages. Without a
+    # warehouse the sale could never draw stock or post its COGS (8.5k lines
+    # did exactly that before this check). Locks the batch rows, so two tills
+    # selling the last unit serialise here.
+    stock_errors = sale_stock_errors(data['items'], items_by_id,
+                                     warehouse.id if warehouse else None) if stock_guard else []
+    if stock_errors:
+        return Response({'error': ' '.join(stock_errors), 'stock': stock_errors},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # ── Create Invoice ────────────────────────────────────────────────────
+
+    invoice = Invoice.objects.create(
+        datetime=data.get('datetime') or timezone.now(),
+        patient_no=patient,
+        payment_method=payment_method_obj,
+        payment_account=payment_account_obj,
+        discount=data['discount'],
+        cashier=cashier,
+        warehouse=warehouse,
+        tax=data['tax'],
+        additional_charges=data['additional_charges'],
+        grand_total=data['grand_total'],
+        notes=data.get('notes', ''),
+        promotion_code=(data.get('promotion_code') or '').strip(),
+        # POS is a locked module: the sale is booked where the till is,
+        # whatever branch the client has selected elsewhere in the app.
+        # A sale resolved from Transaksi Bermasalah keeps the branch it was
+        # uploaded from instead (services/problem_transactions.py).
+        branch=(write_branch(request, locked=True)
+                if branch is _BRANCH_FROM_REQUEST else branch),
+        # The till's own number (INV/DDMMYYYY/###). The server numbers the
+        # sale itself; this is kept so a sale sent twice can be recognised.
+        till_invoice_number=(data.get('till_invoice_number') or '').strip()[:30],
+    )
+
+    # ── Create InvoiceItems ───────────────────────────────────────────────
+
+    InvoiceItem.objects.bulk_create([
+        InvoiceItem(
+            invoice=invoice,
+            item=items_by_id[i['item_id']] if i.get('item_id') else None,
+            item_name=i.get('item_name', '') if not i.get('item_id') else '',
+            quantity=i['quantity'],
+            price=i['price'],
+            discount_pct=i.get('discount_pct', 0),
+        )
+        for i in data['items']
+    ])
+
+    # ── Split payment rows ────────────────────────────────────────────────
+
+    if split_rows:
+        for row in split_rows:
+            row.invoice = invoice
+        InvoicePayment.objects.bulk_create(split_rows)
+
+    # ── Stock: out of the batches now ─────────────────────────────────────
+    # Real time, in this transaction: the guard above locked the batch rows,
+    # so the units it found free are the units taken here. Each line keeps
+    # its FIFO cost for the journal. See services/sale_stock.py.
+    apply_invoice_stock(invoice)
+
+    # ── Accounting ────────────────────────────────────────────────────────
+    # Phase 2: journal posting is deferred. A brand-new invoice always
+    # starts posting_status='unposted' (the model default) and carries
+    # zero LedgerEntry rows until POST /api/accounting/journal/run/ sweeps
+    # its transaction date — see managementsys/services/journal_engine.py.
+    # Only the ledger waits; the stock has already moved.
+
+    # ── Treatment Packages: sales + redemptions ───────────────────────────
+    # Sale: any line whose item is a TreatmentPackage.catalog_item creates
+    #   one PatientPackage per quantity (rounded down).
+    # Redemption: any line with redeem_patient_package_id consumes one
+    #   session from that PatientPackage for the given treatment.
+    _handle_packages(invoice, patient, data['items'], items_by_id)
+
+    # ── Close the visits it paid for, link their patients ─────────────────
+    settle_visits(invoice, visits, actor=_actor(request))
+
+    AuditLog.objects.create(
+        performed_by=_actor(request),
+        action='CREATE',
+        entity_type='Invoice',
+        entity_id=str(invoice.id),
+        description=f'Invoice {invoice.invoice_number} created, {len(data["items"])} item(s), total {invoice.grand_total}',
+    )
+
+    # ── Promotion ─────────────────────────────────────────────────────────
+
+    promotion_code = (payload.get('promotion_code') or '').strip()
+    if promotion_code:
+        promo, discount_amount, error = validate_promotion(
+            promotion_code, patient, data['grand_total']
+        )
+        if promo:
+            PromotionUsage.objects.create(
+                promotion=promo,
+                patient_no=patient,
+                invoice=invoice,
+                discount_applied=discount_amount,
+            )
+            invoice.promotion = promo
+            invoice.save(update_fields=['promotion'])
+        else:
+            logger.warning(
+                'Promotion code %r skipped on invoice %s: %s',
+                promotion_code, invoice.invoice_number, error,
+            )
+
+    # ── CRM refresh ───────────────────────────────────────────────────────
+
+    if patient is not None:
+        refresh_crm_profile(patient)
+    for link in invoice.shared_patient_links.select_related('patient'):
+        refresh_crm_profile(link.patient)
+
+    invoice = (
+        Invoice.objects
+        .select_related('patient_no', 'cashier', 'warehouse', 'payment_method', 'payment_account')
+        .prefetch_related(*INVOICE_READ_PREFETCH)
+        .get(pk=invoice.pk)
+    )
+    return Response(
+        InvoiceReadSerializer(invoice).data,
+        status=status.HTTP_201_CREATED,
+    )
 
 
 class InvoiceListView(APIView):
@@ -886,7 +940,7 @@ class InvoiceListView(APIView):
         qs = (
             Invoice.objects
             .select_related('patient_no', 'cashier', 'warehouse', 'payment_method', 'payment_account')
-            .prefetch_related('items__item', 'payments__payment_method', 'payments__payment_account')
+            .prefetch_related(*INVOICE_READ_PREFETCH)
             .order_by('-datetime')
         )
         qs = filter_by_branch(qs, request, include_null=True)
@@ -894,12 +948,21 @@ class InvoiceListView(APIView):
             qs = qs.filter(invoice_number=inv_no)
         elif q := request.GET.get('q', '').strip():
             from django.db.models import Q
-            qs = qs.filter(
+            # A shared bill is found by any patient on it. Matched as a
+            # subquery so the join to InvoicePatient cannot repeat a row.
+            qs = qs.filter(pk__in=Invoice.objects.filter(
                 Q(invoice_number__icontains=q) |
                 Q(patient_no__name__icontains=q) |
                 Q(patient_no__patient_no__icontains=q) |
+                Q(shared_patient_links__patient__name__icontains=q) |
+                Q(shared_patient_links__patient__patient_no__icontains=q) |
                 Q(notes__icontains=q)
-            )
+            ).values('pk'))
+        # One patient's history: invoices they paid, and shared bills that
+        # covered them too. Exact, unlike q, so J000012 does not match J0000120.
+        if patient_no := request.GET.get('patient_no', '').strip():
+            qs = qs.filter(pk__in=Invoice.objects.filter(
+                Invoice.for_patient(patient_no)).values('pk'))
         if method := request.GET.get('payment_method', '').strip():
             qs = qs.filter(payment_method_id=method)
         if account := request.GET.get('payment_account', '').strip():
@@ -943,7 +1006,7 @@ class InvoiceDetailView(APIView):
             return (
                 Invoice.objects
                 .select_related('patient_no', 'cashier', 'warehouse', 'payment_method', 'payment_account')
-                .prefetch_related('items__item', 'payments__payment_method', 'payments__payment_account')
+                .prefetch_related(*INVOICE_READ_PREFETCH)
                 .get(pk=pk)
             )
         except Invoice.DoesNotExist:
@@ -972,7 +1035,9 @@ class InvoiceDetailView(APIView):
         return self.put(request, pk)
 
     @transaction.atomic
-    def put(self, request, pk):
+    def put(self, request, pk, stock_guard=True):
+        # stock_guard=False: see create_invoice. Only reconcile_ipos_sales
+        # passes it; the endpoint never does.
         invoice = self._get(pk)
         if invoice is None:
             return Response({'error': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
@@ -1043,7 +1108,7 @@ class InvoiceDetailView(APIView):
         stock_changed = (invoice.posting_status != 'excluded'
                          and (new_signature != old_signature
                               or new_wh_id != invoice.warehouse_id))
-        if stock_changed:
+        if stock_changed and stock_guard:
             if replacing_items:
                 check_lines, check_items = data['items'], new_items_by_id
             else:
@@ -1315,7 +1380,10 @@ class InvoiceDetailView(APIView):
         )
 
         # ── CRM refresh ───────────────────────────────────────────────────────
-        # Both patients when the invoice moved between them.
+        # Both patients when the invoice moved between them. A payer who was
+        # one of the shared bill's other patients stops being listed twice.
+        if invoice.patient_no_id:
+            invoice.shared_patient_links.filter(patient_id=invoice.patient_no_id).delete()
         for p in {old_patient, invoice.patient_no}:
             if p is not None:
                 refresh_crm_profile(p)
@@ -1327,7 +1395,7 @@ class InvoiceDetailView(APIView):
         return Response(InvoiceReadSerializer(
             Invoice.objects
             .select_related('patient_no', 'cashier', 'warehouse', 'payment_method', 'payment_account')
-            .prefetch_related('items__item', 'payments__payment_method', 'payments__payment_account')
+            .prefetch_related(*INVOICE_READ_PREFETCH)
             .get(pk=pk)
         ).data)
 
@@ -1400,6 +1468,9 @@ class InvoiceDetailView(APIView):
 
         if patient is not None:
             refresh_crm_profile(patient)
+        # A voided shared bill is no longer a visit for anyone on it.
+        for link in invoice.shared_patient_links.select_related('patient'):
+            refresh_crm_profile(link.patient)
 
         AuditLog.objects.create(
             performed_by=_actor(request),
@@ -1421,7 +1492,7 @@ class InvoiceExportView(APIView):
         qs = (
             Invoice.objects
             .select_related('patient_no', 'cashier', 'warehouse', 'payment_method', 'payment_account')
-            .prefetch_related('items__item', 'payments__payment_method', 'payments__payment_account')
+            .prefetch_related(*INVOICE_READ_PREFETCH)
             .order_by('-datetime')
         )
         if q := request.GET.get('q', '').strip():

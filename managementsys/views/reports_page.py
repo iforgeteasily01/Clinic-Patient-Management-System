@@ -8,7 +8,7 @@ import openpyxl
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
-from django.db.models import Count, DecimalField, F, Q, Sum, Value
+from django.db.models import BooleanField, Case, Count, DecimalField, F, Q, Sum, Value, When
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from django.utils import timezone
@@ -68,6 +68,12 @@ def payment_method_breakdown(invoices):
     caller that forgot the filter would otherwise drop a voided split invoice
     while still counting a voided single-method one.
 
+    A sale with no payment method is bucketed by what *is* known about it, via
+    ``sales_report.payment_label``: iPos imports get their own *Impor iPos*
+    row, a sale with only a payment account gets one row per account
+    (*Bank BCA (metode tidak tercatat)*), and only a sale with neither is
+    *Tidak Diketahui*. Those rows carry ``payment_method_id = None``.
+
     Returns ``[{'payment_method_id', 'method', 'account_number', 'total',
     'invoice_count'}]``, largest first, with ``total`` as a Decimal.
     """
@@ -81,10 +87,21 @@ def payment_method_breakdown(invoices):
 
     rows = {}
 
-    def add(method_id, name, account_number, total, count):
-        row = rows.setdefault(method_id, {
-            'payment_method_id': method_id,
-            'method': name or 'Tidak Diketahui',
+    def add(r, is_ipos, total, count):
+        if r['payment_method_id']:
+            key = ('method', r['payment_method_id'])
+            account_number = r['payment_method__linked_account__account_number']
+        elif is_ipos:
+            key, account_number = ('ipos',), None
+        elif r['payment_account_id']:
+            key = ('account', r['payment_account_id'])
+            account_number = r['payment_account__account_number']
+        else:
+            key, account_number = ('unknown',), None
+        row = rows.setdefault(key, {
+            'payment_method_id': r['payment_method_id'],
+            'method': sales_report.payment_label(
+                r['payment_method__name'], r['payment_account__name'], is_ipos),
             'account_number': account_number,
             'total': Decimal('0'),
             'invoice_count': 0,
@@ -92,28 +109,35 @@ def payment_method_breakdown(invoices):
         row['total'] += total or Decimal('0')
         row['invoice_count'] += count
 
+    group_by = (
+        'payment_method_id', 'payment_method__name',
+        'payment_method__linked_account__account_number',
+        'payment_account_id', 'payment_account__name',
+        'payment_account__account_number',
+    )
+
     unsplit = (
         invoices.exclude(id__in=split_invoice_ids)
-        .values('payment_method_id', 'payment_method__name',
-                'payment_method__linked_account__account_number')
+        .annotate(is_ipos=Case(
+            When(invoice_number__startswith=sales_report.IPOS_PREFIX, then=True),
+            default=False, output_field=BooleanField(),
+        ))
+        .values(*group_by, 'is_ipos')
         .annotate(total=Sum('grand_total'), invoice_count=Count('id'))
     )
     for r in unsplit:
-        add(r['payment_method_id'], r['payment_method__name'],
-            r['payment_method__linked_account__account_number'],
-            r['total'], r['invoice_count'])
+        add(r, r['is_ipos'], r['total'], r['invoice_count'])
 
+    # A split tender with no method is named by its account, never as iPos:
+    # imports carry no tenders at all.
     split = (
         InvoicePayment.objects
         .filter(invoice__in=invoices)
-        .values('payment_method_id', 'payment_method__name',
-                'payment_method__linked_account__account_number')
+        .values(*group_by)
         .annotate(total=Sum('amount'), invoice_count=Count('invoice_id', distinct=True))
     )
     for r in split:
-        add(r['payment_method_id'], r['payment_method__name'],
-            r['payment_method__linked_account__account_number'],
-            r['total'], r['invoice_count'])
+        add(r, False, r['total'], r['invoice_count'])
 
     return sorted(rows.values(), key=lambda r: r['total'], reverse=True)
 

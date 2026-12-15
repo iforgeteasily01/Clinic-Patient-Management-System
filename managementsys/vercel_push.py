@@ -158,7 +158,8 @@ def checkin_event(active_patient) -> dict:
         'patient_name': patient_name,
         'patient_no':   patient_no,
         'timestamp':    active_patient.visit_time,
-        'payload':      {'source_key': f'ap:{active_patient.pk}'},
+        'payload':      {'source_key': f'ap:{active_patient.pk}',
+                         'active_patient_id': active_patient.pk},
     }
 
 
@@ -181,7 +182,54 @@ def treatment_event(session) -> dict:
         'patient_name': patient_name,
         'patient_no':   patient_no,
         'timestamp':    session.session_time,
-        'payload':      {'source_key': f'ts:{session.pk}'},
+        # The visit this session belongs to: the dashboard drops it from the
+        # live count when that visit's visit_closed arrives.
+        'payload':      {'source_key': f'ts:{session.pk}',
+                         'active_patient_id': session.active_patient_id},
+    }
+
+
+def _closure_person(closure):
+    if closure.patient_id and closure.patient:
+        return closure.patient.name, closure.patient.patient_no
+    return closure.guest_name or 'Guest', None
+
+
+def closure_event(closure) -> dict:
+    """``visit_closed`` for a VisitClosure: the visit left the clinic.
+
+    Keyed on the visit, so a re-sync replaces rather than repeats it. The
+    dashboard takes the visit out of "currently in treatment" on this, whatever
+    the reason — paid, paid on another patient's bill, or dismissed.
+    """
+    name, number = _closure_person(closure)
+    return {
+        'event_type':   'visit_closed',
+        'patient_name': name,
+        'patient_no':   number,
+        'timestamp':    closure.closed_at,
+        'payload': {
+            'source_key':        f'close:ap:{closure.active_patient_id}',
+            'active_patient_id': closure.active_patient_id,
+            'reason':            closure.reason,
+            'invoice_number':    closure.invoice_number or None,
+        },
+    }
+
+
+def closure_checkin_event(closure) -> dict | None:
+    """The check-in of a closed visit, rebuilt from its VisitClosure — the
+    ActivePatient row it was pushed from is gone. Same key as the live push."""
+    if closure.visit_time is None:
+        return None
+    name, number = _closure_person(closure)
+    return {
+        'event_type':   'checkin',
+        'patient_name': name,
+        'patient_no':   number,
+        'timestamp':    closure.visit_time,
+        'payload':      {'source_key': f'ap:{closure.active_patient_id}',
+                         'active_patient_id': closure.active_patient_id},
     }
 
 
@@ -219,6 +267,11 @@ def build_invoice_event(invoice) -> dict | None:
 
     primary_name = tender_name(invoice.payment_method, invoice.payment_account)
 
+    patient_nos = [patient_no] if patient_no else []
+    for link in invoice.shared_patient_links.all():
+        if link.patient_id not in patient_nos:
+            patient_nos.append(link.patient_id)
+
     # Split tenders are stored only for a genuine split; a single-method
     # invoice has no rows and settles its whole total on the invoice's method.
     payments = [
@@ -252,6 +305,9 @@ def build_invoice_event(invoice) -> dict | None:
             'invoice_number':      invoice.invoice_number,
             'grand_total':         str(invoice.grand_total),
             'payment_method_name': primary_name,
+            # Every patient the bill covers, payer first: a shared bill settles
+            # several visits, and each of them is no longer in treatment.
+            'patient_nos':         patient_nos,
             'payments':            payments,
             'items':               items,
         },
@@ -266,6 +322,7 @@ def push_invoice(invoice_pk: int):
         .prefetch_related(
             'items__item__item_category',
             'payments__payment_method', 'payments__payment_account',
+            'shared_patient_links',
         )
         .filter(pk=invoice_pk)
         .first()

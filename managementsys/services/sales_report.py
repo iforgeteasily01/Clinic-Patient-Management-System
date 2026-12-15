@@ -24,11 +24,38 @@ from zoneinfo import ZoneInfo
 from django.db.models import Count, Sum
 from django.db.models.functions import TruncDate
 
+from ..accounting_checks import IMPORTED_INVOICE_PREFIX
 from ..models import Invoice, InvoicePayment, SalesReturn
 from .branches import filter_by_branch
 
 JAKARTA = ZoneInfo('Asia/Jakarta')
 ZERO = Decimal('0')
+
+IPOS_PREFIX = f'{IMPORTED_INVOICE_PREFIX}-'
+IPOS_LABEL = 'Impor iPos'
+UNKNOWN_LABEL = 'Tidak Diketahui'
+
+
+def payment_label(method_name, account_name=None, is_ipos=False):
+    """What to call a payment, from the most specific thing recorded about it.
+
+    A sale with no payment method is not one case but three, and lumping them
+    under one "unknown" hid which of them needs attention:
+
+    - **an iPos import** — the import never carried how the sale was paid. It is
+      history kept out of the journal, not a gap anybody can fill;
+    - **a known account, no method** — sales keyed between June and August 2026
+      carry only ``payment_account``. "Bank BCA" backs three methods (transfer,
+      debit, credit), so the method is named as unrecorded rather than guessed;
+    - **nothing at all** — genuinely unknown.
+    """
+    if method_name:
+        return method_name
+    if is_ipos:
+        return IPOS_LABEL
+    if account_name:
+        return f'{account_name} (metode tidak tercatat)'
+    return UNKNOWN_LABEL
 
 _ID_WEEKDAYS = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu']
 
@@ -133,11 +160,14 @@ def _payment_labels(invoice_ids):
     rows = (
         InvoicePayment.objects
         .filter(invoice_id__in=invoice_ids)
-        .select_related('payment_method')
+        .select_related('payment_method', 'payment_account')
         .order_by('invoice_id', 'sort_order', 'id')
     )
     for p in rows:
-        name = p.payment_method.name if p.payment_method_id else 'Tidak Diketahui'
+        name = payment_label(
+            p.payment_method.name if p.payment_method_id else None,
+            p.payment_account.name if p.payment_account_id else None,
+        )
         amount = f'{p.amount:,.0f}'.replace(',', '.')
         labels.setdefault(p.invoice_id, []).append(f'{name} {amount}')
     return {k: ' + '.join(v) for k, v in labels.items()}
@@ -151,7 +181,9 @@ def invoice_rows(invoices):
     the first method the cashier picked.
     """
     invoices = list(
-        invoices.select_related('patient_no', 'payment_method', 'cashier', 'branch')
+        invoices.select_related(
+            'patient_no', 'payment_method', 'payment_account', 'cashier', 'branch',
+        )
     )
     split_labels = _payment_labels([inv.id for inv in invoices])
     out = []
@@ -159,10 +191,12 @@ def invoice_rows(invoices):
         local = inv.datetime.astimezone(JAKARTA)
         if inv.id in split_labels:
             payment = split_labels[inv.id]
-        elif inv.payment_method_id:
-            payment = inv.payment_method.name
         else:
-            payment = ''
+            payment = payment_label(
+                inv.payment_method.name if inv.payment_method_id else None,
+                inv.payment_account.name if inv.payment_account_id else None,
+                inv.invoice_number.startswith(IPOS_PREFIX),
+            )
         out.append({
             'id': inv.id,
             'invoice_number': inv.invoice_number,

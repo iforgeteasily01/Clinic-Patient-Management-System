@@ -10,10 +10,11 @@ from rest_framework.views import APIView
 from ..api.serializers import BillingPatientSerializer, todays_notes_by_visit
 from ..models import (
     EXCLUDED, ActivePatient, AppUser, AuditLog, ChartOfAccounts, Invoice, InvoiceItem,
-    PatientNote, PaymentMethod,
+    PatientNote, PaymentMethod, VisitClosure,
 )
 from ..services.branches import filter_by_branch, write_branch
 from ..services.cash_accounts import cash_bank_account_ids
+from ..services.visit_closure import close_visit
 from .patient_page import _release_beauticians
 
 
@@ -267,7 +268,7 @@ class BillingCompleteView(APIView):
                 entity_id=str(active_patient.id),
                 description=f'Billing queue entry cleared for {label} (invoice created by POS)',
             )
-            active_patient.delete()
+            close_visit(active_patient, VisitClosure.PAID, actor=_actor(request))
             return Response({'invoice_number': ''}, status=status.HTTP_200_OK)
 
         lines = _visit_lines(active_patient)
@@ -286,7 +287,7 @@ class BillingCompleteView(APIView):
                     f'billed on {existing.invoice_number}; duplicate invoice not created'
                 ),
             )
-            active_patient.delete()
+            close_visit(active_patient, VisitClosure.PAID, invoice=existing, actor=_actor(request))
             return Response(
                 {'invoice_number': existing.invoice_number, 'already_invoiced': True},
                 status=status.HTTP_200_OK,
@@ -327,7 +328,7 @@ class BillingCompleteView(APIView):
             description=f'Invoice {invoice.invoice_number} created via billing queue for {label}',
         )
 
-        active_patient.delete()
+        close_visit(active_patient, VisitClosure.PAID, invoice=invoice, actor=_actor(request))
         return Response(
             {'invoice_number': invoice.invoice_number},
             status=status.HTTP_200_OK,
@@ -405,7 +406,7 @@ class ActivePatientMarkPaidView(APIView):
                         f'{existing.invoice_number}; duplicate invoice not created'
                     ),
                 )
-                active_patient.delete()
+                close_visit(active_patient, VisitClosure.PAID, invoice=existing, actor=_actor(request))
                 return Response(
                     {'invoice_number': existing.invoice_number, 'already_invoiced': True},
                     status=status.HTTP_200_OK,
@@ -433,7 +434,7 @@ class ActivePatientMarkPaidView(APIView):
                         f'no treatments recorded, no invoice created'
                     ),
                 )
-                active_patient.delete()
+                close_visit(active_patient, VisitClosure.PAID, actor=_actor(request))
                 return Response({'invoice_number': '', 'no_invoice': True}, status=status.HTTP_200_OK)
 
             if exclude:
@@ -469,7 +470,7 @@ class ActivePatientMarkPaidView(APIView):
                 entity_id=str(invoice.id),
                 description=description,
             )
-            active_patient.delete()
+            close_visit(active_patient, VisitClosure.PAID, invoice=invoice, actor=_actor(request))
 
         return Response(
             {'invoice_number': invoice.invoice_number, 'posting_status': invoice.posting_status},

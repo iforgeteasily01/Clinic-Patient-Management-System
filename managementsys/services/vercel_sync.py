@@ -12,10 +12,12 @@ lib/events.js``), so a day can be synced any number of times.
 
 * invoices and voids — always. Sales are counted from these.
 * treatment starts — always; ``TreatmentSession`` rows are kept.
-* check-ins — **only visits still open**. ``ActivePatient`` is deleted when a
-  visit closes, so a closed visit's check-in survives only as the event that
-  was pushed live. The report says so rather than presenting a short count as
-  the truth.
+* check-ins — open visits from ``ActivePatient``, closed ones from their
+  ``VisitClosure`` (migration 0132). A visit closed before 0132 left no
+  closure, so its check-in survives only as the event pushed live.
+* visit closures — always since 0132. They take a patient out of the
+  dashboard's "currently in treatment"; without them a dismissed visit stayed
+  live all day.
 
 Days are cut in Asia/Jakarta, like the dashboard.
 """
@@ -27,7 +29,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .. import vercel_push
-from ..models import ActivePatient, Invoice, TreatmentSession
+from ..models import ActivePatient, Invoice, TreatmentSession, VisitClosure
 
 JAKARTA = ZoneInfo('Asia/Jakarta')
 
@@ -83,6 +85,24 @@ def collect(day: date) -> dict:
         .order_by('visit_time', 'pk')
     ]
 
+    closed_checkins = [
+        e for e in (
+            vercel_push.closure_checkin_event(c)
+            for c in VisitClosure.objects
+            .filter(visit_time__gte=start, visit_time__lt=end)
+            .select_related('patient')
+            .order_by('visit_time', 'pk')
+        ) if e
+    ]
+
+    closures = [
+        vercel_push.closure_event(c)
+        for c in VisitClosure.objects
+        .filter(closed_at__gte=start, closed_at__lt=end)
+        .select_related('patient')
+        .order_by('closed_at', 'pk')
+    ]
+
     treatments = [
         vercel_push.treatment_event(s)
         for s in TreatmentSession.objects
@@ -98,6 +118,7 @@ def collect(day: date) -> dict:
         .prefetch_related(
             'items__item__item_category',
             'payments__payment_method', 'payments__payment_account',
+            'shared_patient_links',
         )
         .order_by('datetime', 'pk')
     )
@@ -127,12 +148,15 @@ def collect(day: date) -> dict:
     revenue = sum((Decimal(e['payload']['grand_total']) for e in sales), Decimal('0'))
     return {
         'day': day,
-        'checkins': checkins,
+        'checkins': checkins + closed_checkins,
+        'closures': closures,
         'treatments': treatments,
         'sales': sales,
         'voids': voids,
         'clinic': {
             'open_visits': len(checkins),
+            'closed_visits': len(closed_checkins),
+            'visit_closures': len(closures),
             'treatment_starts': len(treatments),
             'invoices': len(sales),
             'revenue': f'{revenue:.2f}',
@@ -179,7 +203,8 @@ def run(day: date, chunk_size: int = CHUNK_SIZE) -> dict:
     """Send every rebuildable event of ``day``. Never raises for a network fault."""
     config = config_status()
     data = collect(day)
-    events = data['checkins'] + data['treatments'] + data['sales'] + data['voids']
+    # Closures after the treatment starts they close, as they happened.
+    events = data['checkins'] + data['treatments'] + data['closures'] + data['sales'] + data['voids']
     wire = [vercel_push.wire_event(e) for e in events]
 
     report = {

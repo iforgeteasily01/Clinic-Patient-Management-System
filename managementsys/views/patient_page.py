@@ -1,6 +1,6 @@
 import re
 
-from ..models import Patient, ActivePatient, patientStatus, Treatment, Beauticians, TreatmentSession, AppUser, AuditLog, PatientNote
+from ..models import Patient, ActivePatient, patientStatus, Treatment, Beauticians, TreatmentSession, AppUser, AuditLog, PatientNote, VisitClosure
 from django.http import HttpResponse
 from django.db import transaction
 from django.db.models import Max, Q
@@ -12,6 +12,7 @@ from rest_framework.response import Response
 from ..api.serializers import PatientSerializer, PatientSyncSerializer, ActivePatientSerializer, TreatmentSerializer
 from ..services.branches import filter_by_branch, write_branch
 from ..services import beautician_assignment
+from ..services.visit_closure import close_visit
 
 
 def _actor(request):
@@ -240,7 +241,7 @@ class ActivePatientUpdateStatusView(APIView):
                     entity_id=str(active_patient.id),
                     description=f'ActivePatient #{active_patient.id} dismissed (status {target_status}) — visit note recorded',
                 )
-                active_patient.delete()
+                close_visit(active_patient, VisitClosure.CANCELLED, actor=_actor(request))
             return Response({'deleted': True}, status=status.HTTP_200_OK)
 
         with transaction.atomic():

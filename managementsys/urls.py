@@ -150,6 +150,15 @@ urlpatterns = [
     path('api/invoices/import/', views.InvoiceImportView.as_view(), name='invoice-import'),
     path('api/invoices/<int:pk>/', views.InvoiceDetailView.as_view(), name='invoice-detail'),
 
+    # Transaksi Bermasalah — till sales handed over to be fixed in the webapp.
+    # 'status' before '<int:pk>' only for readability; the converter is int.
+    path('api/problem-transactions/', views.ProblemTransactionListView.as_view(), name='problem-transactions'),
+    path('api/problem-transactions/status/', views.ProblemTransactionStatusView.as_view(), name='problem-transactions-status'),
+    path('api/problem-transactions/<int:pk>/', views.ProblemTransactionDetailView.as_view(), name='problem-transaction-detail'),
+    path('api/problem-transactions/<int:pk>/resolve/', views.ProblemTransactionResolveView.as_view(), name='problem-transaction-resolve'),
+    path('api/problem-transactions/<int:pk>/link/', views.ProblemTransactionLinkView.as_view(), name='problem-transaction-link'),
+    path('api/problem-transactions/<int:pk>/reject/', views.ProblemTransactionRejectView.as_view(), name='problem-transaction-reject'),
+
     # Sales returns — a return is its own document against an invoice, never an
     # edit of it. 'preview' is declared before '<int:pk>' out of habit; it could
     # not be shadowed anyway, since the converter is int.

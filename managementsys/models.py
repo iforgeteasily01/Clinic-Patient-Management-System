@@ -728,12 +728,28 @@ class Invoice(models.Model):
     # still draws those at posting — and on excluded invoices, which never move
     # stock. ``manage.py apply_pending_sale_stock`` draws the leftovers now.
     stock_moved_at     = models.DateTimeField(null=True, blank=True)
+    # Medya-Cashier's own number for this sale (INV/DDMMYYYY/###), sent from
+    # 1.0.35 and set when a Transaksi Bermasalah entry is resolved (migration
+    # 0133). Never the invoice number — the server numbers its sales — and not
+    # unique: two tills number their days independently. It is what lets a
+    # second copy of the same sale be recognised (services/problem_transactions.py).
+    till_invoice_number = models.CharField(max_length=30, blank=True, default='', db_index=True)
+    # A shared bill's other patients live in InvoicePatient (shared_patient_links).
+    # Deliberately not a ManyToManyField: patient_renumber refuses any M2M to
+    # Patient, and plain FKs move with a renumber like every other table.
 
     class Meta:
         ordering = ['-datetime']
 
     def __str__(self):
         return self.invoice_number
+
+    @classmethod
+    def for_patient(cls, patient):
+        """Q matching every invoice a patient appears on: as payer or as a
+        patient a shared bill also covered."""
+        from django.db.models import Q
+        return Q(patient_no=patient) | Q(shared_patient_links__patient=patient)
 
     @property
     def stock_is_out(self):
@@ -777,6 +793,139 @@ class Invoice(models.Model):
                         or not Invoice.objects.filter(invoice_number=self.invoice_number).exists()):
                     self.invoice_number = ''
                     raise
+
+
+class ProblemTransaction(models.Model):
+    """A till sale that could not be sent, handed to the server to be fixed (0133).
+
+    Medya-Cashier's *Transaksi Bermasalah* page uploads a sale it cannot send
+    (unknown patient, unlinked item, no stock, offline sale, …) here instead of
+    retrying it. Nothing about the upload is validated against the rules a sale
+    must meet — that is the point: the till keeps what it has, as it has it, and
+    the sale is fixed in the webapp (``/pos/problems``) and created through the
+    ordinary invoice-create path, dated at the moment of sale.
+
+    Until resolved it is not a sale: no ledger, no stock, no CRM, no dashboard.
+    ``(till_machine, till_invoice_number)`` is unique, so re-sending from the
+    same till updates the open entry rather than creating a second.
+
+    See ``services/problem_transactions.py``.
+    """
+    OPEN, RESOLVED, REJECTED = 'open', 'resolved', 'rejected'
+    STATUS_CHOICES = [(OPEN, 'Open'), (RESOLVED, 'Resolved'), (REJECTED, 'Rejected')]
+    # How a resolved entry was settled.
+    CREATED, EXISTING = 'created', 'existing'
+    RESOLUTION_CHOICES = [
+        (CREATED, 'Invoice created from it'),
+        (EXISTING, 'Already on the server'),
+        (REJECTED, 'Rejected'),
+    ]
+
+    till_invoice_number = models.CharField(max_length=30)
+    till_machine        = models.CharField(max_length=100, blank=True, default='')
+    app_version         = models.CharField(max_length=40, blank=True, default='')
+    sale_datetime       = models.DateTimeField()
+    # As typed on the till; not a FK — an unknown number is a typical problem.
+    patient_no          = models.CharField(max_length=50, blank=True, default='')
+    grand_total         = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    # The sale as the till holds it: header fields, lines (with item code and
+    # name), split tenders. Kept verbatim, updated only by a re-upload.
+    payload             = models.JSONField(default=dict)
+    # What the till itself diagnosed, and the server refusals it logged.
+    till_problems       = models.JSONField(default=list)
+    cashier             = models.ForeignKey('AppUser', on_delete=models.SET_NULL, null=True, blank=True,
+                                            related_name='problem_transactions_sold')
+    uploaded_by         = models.ForeignKey('AppUser', on_delete=models.SET_NULL, null=True, blank=True,
+                                            related_name='problem_transactions_uploaded')
+    uploaded_at         = models.DateTimeField(auto_now_add=True)
+    updated_at          = models.DateTimeField(auto_now=True)
+    upload_count        = models.PositiveIntegerField(default=1)
+    branch              = models.ForeignKey('Branch', on_delete=models.PROTECT, null=True, blank=True,
+                                            related_name='problem_transactions')
+
+    status              = models.CharField(max_length=10, choices=STATUS_CHOICES, default=OPEN, db_index=True)
+    resolution          = models.CharField(max_length=10, choices=RESOLUTION_CHOICES, blank=True, default='')
+    invoice             = models.ForeignKey(Invoice, on_delete=models.SET_NULL, null=True, blank=True,
+                                            related_name='problem_transactions')
+    resolved_by         = models.ForeignKey('AppUser', on_delete=models.SET_NULL, null=True, blank=True,
+                                            related_name='problem_transactions_resolved')
+    resolved_at         = models.DateTimeField(null=True, blank=True)
+    resolution_note     = models.CharField(max_length=500, blank=True, default='')
+
+    class Meta:
+        ordering = ['-sale_datetime', '-id']
+        constraints = [
+            models.UniqueConstraint(fields=['till_machine', 'till_invoice_number'],
+                                    name='uniq_problem_tx_till_number'),
+        ]
+
+    def __str__(self):
+        return f'{self.till_invoice_number} ({self.status})'
+
+
+class InvoicePatient(models.Model):
+    """One more patient a shared bill paid for (migration 0132).
+
+    When a cashier settles several queue visits on one invoice, the payer is
+    ``Invoice.patient_no`` and every other patient gets a row here, so each of
+    them sees the same invoice in their own history instead of having their
+    visit cancelled with nothing to show for it. Money is not split: the whole
+    invoice belongs to the payer for spend, journal and receipts.
+    """
+    invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name='shared_patient_links')
+    patient = models.ForeignKey(Patient, on_delete=models.CASCADE, related_name='shared_invoice_links')
+    # The queue visit this invoice settled for that patient (its row is gone).
+    active_patient_id = models.PositiveIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['id']
+        constraints = [
+            models.UniqueConstraint(fields=['invoice', 'patient'], name='uniq_invoice_shared_patient'),
+        ]
+
+    def __str__(self):
+        return f'{self.invoice_id} → {self.patient_id}'
+
+
+class VisitClosure(models.Model):
+    """How a queue visit ended (migration 0132).
+
+    ``ActivePatient`` is deleted when a visit closes, so without this nothing
+    recorded *that* it closed — the Vercel dashboard kept a dismissed patient
+    "in treatment" for the rest of the day, and a day re-sync could not rebuild
+    a closed visit's check-in. Written for every ActivePatient delete by the
+    post_delete signal (services/visit_closure.py), whichever path deleted it.
+    """
+    PAID = 'paid'
+    SHARED_BILL = 'shared_bill'
+    CANCELLED = 'cancelled'
+    CLOSED = 'closed'
+    REASON_CHOICES = [
+        (PAID, 'Dibayar'),
+        (SHARED_BILL, 'Dibayar di tagihan pasien lain'),
+        (CANCELLED, 'Dibatalkan / selesai lebih awal'),
+        (CLOSED, 'Ditutup'),
+    ]
+
+    # The deleted ActivePatient's id: the dashboard's key for the visit.
+    active_patient_id = models.PositiveIntegerField(unique=True)
+    patient = models.ForeignKey(Patient, on_delete=models.SET_NULL, null=True, blank=True, related_name='visit_closures')
+    guest_name = models.CharField(max_length=100, blank=True, default='')
+    branch = models.ForeignKey('Branch', on_delete=models.SET_NULL, null=True, blank=True, related_name='visit_closures')
+    visit_time = models.DateTimeField(null=True, blank=True)
+    closed_at = models.DateTimeField(default=timezone.now, db_index=True)
+    reason = models.CharField(max_length=20, choices=REASON_CHOICES, default=CLOSED)
+    invoice = models.ForeignKey(Invoice, on_delete=models.SET_NULL, null=True, blank=True, related_name='visit_closures')
+    # Kept beside the FK so the number survives the invoice row.
+    invoice_number = models.CharField(max_length=30, blank=True, default='')
+    closed_by = models.ForeignKey('AppUser', on_delete=models.SET_NULL, null=True, blank=True, related_name='visit_closures')
+
+    class Meta:
+        ordering = ['-closed_at']
+
+    def __str__(self):
+        return f'visit {self.active_patient_id} {self.reason}'
 
 
 class InvoiceItem(models.Model):

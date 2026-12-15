@@ -65,8 +65,10 @@ echo.
 echo Starting servers...
 start "CMS Backend"      cmd /k "%~f0" backend
 start "CMS Frontend"     cmd /k "%~f0" frontend
-start "CMS Reservations" cmd /k "%~f0" reservations
-echo Done. Backend, frontend and the reservation poller launched in separate windows.
+REM Online booking is paused (2026-12-15): its Vercel endpoints were removed, so the
+REM poller would only print errors. Un-REM the next line to bring it back.
+REM start "CMS Reservations" cmd /k "%~f0" reservations
+echo Done. Backend and frontend launched in separate windows.
 exit /b 0
 
 REM ── Backend window ──────────────────────────────────────────────────────────
