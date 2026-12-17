@@ -71,7 +71,6 @@ def _serialize_settings(s):
 
 
 class WhatsAppSettingsView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         return Response(_serialize_settings(WhatsAppSettings.get_solo()))
@@ -133,7 +132,6 @@ def _valid_session_name(name):
 
 
 class WhatsAppStatusView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         s = WhatsAppSettings.get_solo()
@@ -185,7 +183,6 @@ class WhatsAppStatusView(APIView):
 
 
 class WhatsAppSessionView(APIView):
-    permission_classes = [AllowAny]
 
     def post(self, request, action):
         s = WhatsAppSettings.get_solo()
@@ -226,7 +223,6 @@ class WhatsAppSessionView(APIView):
 
 
 class WhatsAppTestMessageView(APIView):
-    permission_classes = [AllowAny]
 
     def post(self, request):
         s = WhatsAppSettings.get_solo()
@@ -264,7 +260,6 @@ class WhatsAppTestMessageView(APIView):
 
 
 class WhatsAppSegmentsView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         s = WhatsAppSettings.get_solo()
@@ -312,7 +307,6 @@ def _render_for(recipient, body, today):
 
 
 class WhatsAppBlastPreviewView(APIView):
-    permission_classes = [AllowAny]
 
     def post(self, request):
         payload = request.data
@@ -384,7 +378,6 @@ def _in_quiet_hours(hour, start, end):
 
 
 class WhatsAppBlastListCreateView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         blasts = WhatsAppBlast.objects.select_related('template', 'created_by')[:50]
@@ -493,7 +486,6 @@ def _dispatch_next_batch(blast, settings_obj, client):
 
 
 class WhatsAppBlastDetailView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request, pk):
         blast = WhatsAppBlast.objects.filter(pk=pk).select_related('template').first()
@@ -576,7 +568,6 @@ def _parse_dt(value):
 
 
 class WhatsAppBlastCancelView(APIView):
-    permission_classes = [AllowAny]
 
     def post(self, request, pk):
         blast = WhatsAppBlast.objects.filter(pk=pk).first()
@@ -635,7 +626,6 @@ def _serialize_blast(b, *, detail=False):
 
 
 class PatientWhatsAppOptInView(APIView):
-    permission_classes = [AllowAny]
 
     def patch(self, request, patient_no):
         patient = Patient.objects.filter(patient_no=patient_no).first()

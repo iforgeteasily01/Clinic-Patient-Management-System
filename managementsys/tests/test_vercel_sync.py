@@ -186,10 +186,9 @@ class TestRun:
 
 @pytest.mark.django_db
 class TestEndpoint:
-    def test_superuser_only(self, auth_api, configured, sent):
-        # auth_api is a cashier.
-        assert auth_api.get(reverse("admin-vercel-sync")).status_code == 403
-        assert auth_api.post(reverse("admin-vercel-sync"), {}, format="json").status_code == 403
+    def test_superuser_only(self, cashier_api, configured, sent):
+        assert cashier_api.get(reverse("admin-vercel-sync")).status_code == 403
+        assert cashier_api.post(reverse("admin-vercel-sync"), {}, format="json").status_code == 403
         assert sent == []
 
     def test_preview_writes_nothing_but_reads_the_dashboard(self, superuser_api, configured, live, sent):

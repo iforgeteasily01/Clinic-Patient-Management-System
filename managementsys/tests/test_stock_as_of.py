@@ -68,8 +68,8 @@ def two_batches(db):
     return {'item': item, 'warehouse': wh, 'old': old, 'new': new}
 
 
-def test_requires_manager_or_superuser(auth_api):
-    res = auth_api.get(reverse('inventory-stock-as-of'), {'date': _today().isoformat()})
+def test_requires_manager_or_superuser(cashier_api):
+    res = cashier_api.get(reverse('inventory-stock-as-of'), {'date': _today().isoformat()})
     assert res.status_code == 403
 
 
@@ -78,10 +78,10 @@ def test_rejects_a_missing_bad_or_future_date(manager_api, params):
     assert manager_api.get(reverse('inventory-stock-as-of'), params).status_code == 400
 
 
-def test_values_each_past_day_at_the_newest_units(manager_api, two_batches):
+def test_values_each_past_day_at_the_newest_units(manager_api, superuser_api, two_batches):
     item, wh = two_batches['item'], two_batches['warehouse']
     # FIFO: 10 from the Rp 1 000 batch, then 5 from the Rp 2 000 batch.
-    _stock_out(manager_api, item, wh, 15, _d(-2))
+    _stock_out(superuser_api, item, wh, 15, _d(-2))
 
     before_new = _row(_as_of(manager_api, _d(-7)), item.code)
     assert Decimal(before_new['quantity']) == 10
@@ -99,9 +99,9 @@ def test_values_each_past_day_at_the_newest_units(manager_api, two_batches):
     assert Decimal(after_out['unit_cost']) == Decimal('2000')
 
 
-def test_as_of_tomorrow_equals_the_batches(manager_api, two_batches):
+def test_as_of_tomorrow_equals_the_batches(manager_api, superuser_api, two_batches):
     item, wh = two_batches['item'], two_batches['warehouse']
-    _stock_out(manager_api, item, wh, 12, _d(-1))
+    _stock_out(superuser_api, item, wh, 12, _d(-1))
     snap = manager_api.post(reverse('inventory-snapshots'), {}, format='json').json()
 
     body = _as_of(manager_api, _d(1))

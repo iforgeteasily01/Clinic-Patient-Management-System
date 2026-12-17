@@ -47,7 +47,6 @@ def _as_aware(value, end_of_day=False):
 
 
 class ActivityLogView(APIView):
-    permission_classes = [IsAppAuthenticated]
 
     def get(self, request):
         if request.user.role not in READER_ROLES:
@@ -121,7 +120,6 @@ class ActivityLogView(APIView):
 
 
 class ActivityLogMetaView(APIView):
-    permission_classes = [IsAppAuthenticated]
 
     LOOKBACK_DAYS = 90
 

@@ -291,7 +291,7 @@ def test_compute_endpoint_refuses_an_unswept_period(books, client):
     request = APIRequestFactory().get(
         '/api/accounting/tax/compute/',
         {'date_from': FROM.isoformat(), 'date_to': TO.isoformat()})
-    force_authenticate(request, user=AppUserFactory())
+    force_authenticate(request, user=AppUserFactory(role='manager'))
     response = TaxComputeView.as_view()(request)
 
     assert response.status_code == 400

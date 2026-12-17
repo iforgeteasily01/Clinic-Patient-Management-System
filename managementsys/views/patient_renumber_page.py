@@ -12,7 +12,6 @@ RENUMBER_ROLES = ('superuser',)
 
 
 class PatientRenumberView(APIView):
-    permission_classes = [IsAppAuthenticated]
 
     def _guard(self, request, patient_no):
         if request.user.role not in RENUMBER_ROLES:

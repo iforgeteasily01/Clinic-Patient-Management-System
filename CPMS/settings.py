@@ -140,6 +140,8 @@ REST_FRAMEWORK = {
         'managementsys.auth_backend.AppUserAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
-        'managementsys.auth_backend.IsAppAuthenticated',
+        # Role per route — see managementsys/access_policy.py. Views must not
+        # set their own permission_classes.
+        'managementsys.access_policy.RoutePolicy',
     ],
 }

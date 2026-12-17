@@ -194,8 +194,8 @@ class TestPreview:
 class TestRenumberApi:
     URL = '/api/admin/patients/J000001/renumber/'
 
-    def test_a_cashier_is_refused(self, auth_api, patient):
-        assert auth_api.post(self.URL, {'new_patient_no': 'J000105'}, format='json').status_code == 403
+    def test_a_cashier_is_refused(self, cashier_api, patient):
+        assert cashier_api.post(self.URL, {'new_patient_no': 'J000105'}, format='json').status_code == 403
         assert Patient.objects.filter(patient_no='J000001').exists()
 
     def test_anonymous_is_refused(self, api, patient):

@@ -612,11 +612,11 @@ def test_a_sale_larger_than_the_shelf_shows_up_as_the_gap(manager_api, stock, gl
     assert Decimal(card['discrepancy']) == Decimal('20')
 
 
-def test_a_journal_run_commits_a_valued_stock_out(manager_api, sim_accounts, stock):
+def test_a_journal_run_commits_a_valued_stock_out(manager_api, superuser_api, sim_accounts, stock):
     """Regression, found by the simulation: check_freshness prefetched 'items' on
     every document kind but transfers, and StockOutLog has none — so the first
     write-off of *purchased* (valued) stock crashed every journal run after it."""
-    res = manager_api.post('/api/inventory/stock-out/', {
+    res = superuser_api.post('/api/inventory/stock-out/', {
         'item_id': stock['item'].id, 'warehouse_id': stock['warehouse'].id,
         'quantity': 3, 'reason': 'expired'}, format='json')
     assert res.status_code == 200, res.content
@@ -628,7 +628,7 @@ def test_a_journal_run_commits_a_valued_stock_out(manager_api, sim_accounts, sto
     assert StockOutLog.objects.get().posting_status == 'posted'
 
 
-def test_a_pencacahan_claims_its_own_batch_not_a_twin_stock_in(manager_api, stock):
+def test_a_pencacahan_claims_its_own_batch_not_a_twin_stock_in(manager_api, superuser_api, stock):
     """Regression, found by seed 20: a zero-value pencacahan output and a manual
     stock-in a moment earlier — same item, warehouse, day and quantity — are
     identical on every matched field. The pencacahan must claim the batch it
@@ -637,11 +637,11 @@ def test_a_pencacahan_claims_its_own_batch_not_a_twin_stock_in(manager_api, stoc
     zero = InventoryItemFactory()
     InventoryBatch.objects.create(item=zero, warehouse=stock['warehouse'], input_date=_today(),
                                   quantity_initial=10, quantity_remaining=10, value=0)
-    res = manager_api.post('/api/inventory/stock-in/', {
+    res = superuser_api.post('/api/inventory/stock-in/', {
         'item_id': target.id, 'warehouse_id': stock['warehouse'].id, 'quantity': 26,
         'input_date': _today().isoformat()}, format='json')
     manual_batch = res.json()['id']
-    res = manager_api.post('/api/inventory/pencacahan/', {
+    res = superuser_api.post('/api/inventory/pencacahan/', {
         'source_item_id': zero.id, 'source_warehouse_id': stock['warehouse'].id, 'source_quantity': 2,
         'target_item_id': target.id, 'target_warehouse_id': stock['warehouse'].id,
         'target_quantity': 26, 'date': _today().isoformat()}, format='json')

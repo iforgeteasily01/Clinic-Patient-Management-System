@@ -59,7 +59,6 @@ def validate_promotion(code, patient, subtotal):
 
 
 class PromotionListCreateView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         qs = (
@@ -145,7 +144,6 @@ class PromotionListCreateView(APIView):
 
 
 class PromotionDetailView(APIView):
-    permission_classes = [AllowAny]
 
     def _get(self, pk):
         try:
@@ -219,7 +217,6 @@ class PromotionDetailView(APIView):
 
 
 class PromotionValidateView(APIView):
-    permission_classes = [AllowAny]
 
     def post(self, request):
         code = (request.data.get('code') or '').strip()

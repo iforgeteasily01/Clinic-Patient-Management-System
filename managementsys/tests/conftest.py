@@ -23,7 +23,11 @@ def api():
 
 @pytest.fixture
 def auth_user(db):
-    user = AppUserFactory(pin="654321")
+    # A superuser: most tests exercise business logic (posting, stock, reports)
+    # and must not trip the route policy (managementsys/access_policy.py). A test
+    # about refusing an unprivileged role uses ``cashier_api`` instead, or sets
+    # ``auth_user.role`` explicitly.
+    user = AppUserFactory(pin="654321", role="superuser")
     user.generate_token()
     return user
 
@@ -32,6 +36,31 @@ def auth_user(db):
 def auth_api(api, auth_user):
     api.credentials(HTTP_AUTHORIZATION=f"Bearer {auth_user.auth_token}")
     return api
+
+
+@pytest.fixture
+def superuser_api(db):
+    """A second, independent superuser client — for setup steps (moving stock)
+    in tests whose ``manager_api`` turns ``auth_user`` into a manager."""
+    user = AppUserFactory(pin="654323", role="superuser")
+    user.generate_token()
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {user.auth_token}")
+    return client
+
+
+@pytest.fixture
+def cashier_user(db):
+    user = AppUserFactory(pin="654322", role="cashier")
+    user.generate_token()
+    return user
+
+
+@pytest.fixture
+def cashier_api(cashier_user):
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {cashier_user.auth_token}")
+    return client
 
 
 @pytest.fixture

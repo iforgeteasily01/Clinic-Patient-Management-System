@@ -8,7 +8,7 @@ from django.db.models import Count, Q, Sum
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import generics, status
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from ..auth_backend import IsAppAuthenticated
@@ -246,11 +246,27 @@ class BeauticianReleaseView(APIView):
         return Response(BeauticianAdminStatusSerializer(beautician).data, status=status.HTTP_200_OK)
 
 
+def _guard_superuser_accounts(request, target=None, new_role=None):
+    """Only a superuser may create, edit, delete or grant a superuser account.
+
+    The route policy lets a manager into user admin; without this a manager
+    could promote themselves (or reset a superuser's PIN) and take every role
+    check in the system with them.
+    """
+    if getattr(request.user, 'role', None) == 'superuser':
+        return
+    if target is not None and target.role == 'superuser':
+        raise PermissionDenied('Hanya superuser yang dapat mengubah akun superuser.')
+    if new_role == 'superuser':
+        raise PermissionDenied('Hanya superuser yang dapat memberi peran superuser.')
+
+
 class AppUserListCreateAdminView(generics.ListCreateAPIView):
     queryset = AppUser.objects.all().order_by('display_name')
     serializer_class = AppUserAdminSerializer
 
     def perform_create(self, serializer):
+        _guard_superuser_accounts(self.request, new_role=serializer.validated_data.get('role'))
         instance = serializer.save()
         AuditLog.objects.create(
             performed_by=_actor(self.request),
@@ -266,6 +282,10 @@ class AppUserDetailAdminView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = AppUserAdminSerializer
 
     def perform_update(self, serializer):
+        _guard_superuser_accounts(
+            self.request, target=serializer.instance,
+            new_role=serializer.validated_data.get('role'),
+        )
         instance = serializer.save()
         AuditLog.objects.create(
             performed_by=_actor(self.request),
@@ -276,6 +296,7 @@ class AppUserDetailAdminView(generics.RetrieveUpdateDestroyAPIView):
         )
 
     def perform_destroy(self, instance):
+        _guard_superuser_accounts(self.request, target=instance)
         AuditLog.objects.create(
             performed_by=_actor(self.request),
             action='DELETE',
@@ -1010,7 +1031,6 @@ class ExpenseAliasDetailView(APIView):
 
 
 class ColorPaletteListCreateView(APIView):
-    permission_classes = [IsAppAuthenticated]
 
     def get(self, request):
         palettes = ColorPalette.objects.all()
@@ -1027,7 +1047,6 @@ class ColorPaletteListCreateView(APIView):
 
 
 class ColorPaletteDetailView(APIView):
-    permission_classes = [IsAppAuthenticated]
 
     def _get(self, pk):
         try:

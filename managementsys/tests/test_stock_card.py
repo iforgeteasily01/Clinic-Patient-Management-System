@@ -57,9 +57,9 @@ def _sell(api, stock, gl_accounts, *, quantity=4, patient=None):
     return Invoice.objects.get(pk=res.json()['id'])
 
 
-def test_requires_manager_or_superuser(auth_api, stock):
-    # auth_user is a cashier: the rows carry patient names.
-    res = auth_api.get(reverse('inventory-item-movements', args=[stock['item'].pk]))
+def test_requires_manager_or_superuser(cashier_api, stock):
+    # A cashier is refused: the rows carry patient names.
+    res = cashier_api.get(reverse('inventory-item-movements', args=[stock['item'].pk]))
     assert res.status_code == 403
 
 
@@ -110,7 +110,7 @@ def test_an_old_sale_is_pending_until_the_journal_run_moves_the_stock(
     assert Decimal(sale['balance_after']) == Decimal('96')
 
 
-def test_the_card_agrees_with_the_batches_after_a_full_cycle(manager_api, stock, gl_accounts, patient):
+def test_the_card_agrees_with_the_batches_after_a_full_cycle(manager_api, superuser_api, stock, gl_accounts, patient):
     invoice = _sell(manager_api, stock, gl_accounts, patient=patient)
     _run_journal(manager_api)
 
@@ -122,7 +122,7 @@ def test_the_card_agrees_with_the_batches_after_a_full_cycle(manager_api, stock,
     assert res.status_code == 201, res.content
     _run_journal(manager_api)
 
-    res = manager_api.post('/api/inventory/stock-out/', {
+    res = superuser_api.post('/api/inventory/stock-out/', {
         'item_id': stock['item'].id, 'warehouse_id': stock['warehouse'].id,
         'quantity': 3, 'reason': 'expired',
     }, format='json')
@@ -154,9 +154,9 @@ def test_excluded_and_voided_sales(manager_api, stock, gl_accounts):
     assert Decimal(card['history_balance']) == Decimal('100')
 
 
-def test_pencacahan_moves_both_items_and_its_batch_is_not_a_stock_in(manager_api, stock):
+def test_pencacahan_moves_both_items_and_its_batch_is_not_a_stock_in(manager_api, superuser_api, stock):
     target = InventoryItemFactory(unit_small='ml')
-    res = manager_api.post('/api/inventory/pencacahan/', {
+    res = superuser_api.post('/api/inventory/pencacahan/', {
         'source_item_id': stock['item'].id, 'source_warehouse_id': stock['warehouse'].id,
         'source_quantity': 2,
         'target_item_id': target.id, 'target_warehouse_id': stock['warehouse'].id,

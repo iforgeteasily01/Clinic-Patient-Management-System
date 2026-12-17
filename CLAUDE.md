@@ -79,7 +79,37 @@ Clinic-Patient-Management-System/
 
 ## Authentication
 
-**All endpoints require authentication** except `GET /api/auth/users/` and `POST /api/auth/login/`.
+**All endpoints require authentication** except `GET /api/auth/users/`, `POST /api/auth/login/`
+and `GET /api/system/health/`.
+
+### Role per route (`managementsys/access_policy.py`)
+`RoutePolicy` is `DEFAULT_PERMISSION_CLASSES`. One table (`RULES`) maps a route
+pattern to the roles that may **read** it (GET/HEAD/OPTIONS) and **write** it
+(optional separate `delete`); first match wins; superuser always passes; an
+unlisted route is open to any logged-in user (the clinical flow and the mobile
+app live there). Roles mirror the web app's `RoleRoute` guards. Shared catalogs
+(payment methods, doctors, treatments, items, palettes, site config) are
+readable by everyone and written by a manager.
+
+- **A view must not set `permission_classes` or `authentication_classes`.**
+  Either bypasses the table. Until 2026-12-17 ~48 views did (`AllowAny`), so
+  invoices, CRM, HR and WhatsApp settings answered without a login, and
+  `/api/admin` + `/api/accounting` let any role in (a beautician could PATCH their
+  own role to superuser). Billing and HR also set `authentication_classes = []`,
+  which hid the token, so billing's audit rows never recorded who closed a visit.
+  Only the self-authenticating auth views and the health probe are exempt
+  (`PUBLIC_VIEWS` in the test).
+- **Only a superuser creates, edits, deletes or grants a superuser** —
+  `_guard_superuser_accounts` in `admin_views.py`. A manager runs user admin
+  otherwise.
+- **An inactive user's token is refused**, not just their login.
+- Every export is downloaded through `apiFetch` as a blob; none is reachable as
+  a bare link any more.
+
+Covered by `tests/test_access_policy.py`: no view overrides the classes, every
+rule matches a real route, an anonymous GET/POST/DELETE is refused on every
+non-public route, and a role matrix. Test fixtures: `auth_api` is a **superuser**;
+use `cashier_api` (or set `auth_user.role`) to test a refusal.
 
 ### How it works
 - `AppUserAuthentication` reads `Authorization: Bearer <token>` from request headers

@@ -649,7 +649,6 @@ def resolve_line_item_ids(lines):
 
 
 class InvoiceCreateView(APIView):
-    permission_classes = [AllowAny]
 
     @transaction.atomic
     def post(self, request):
@@ -934,7 +933,6 @@ def create_invoice(request, payload, *, branch=_BRANCH_FROM_REQUEST, stock_guard
 
 
 class InvoiceListView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         qs = (
@@ -999,7 +997,6 @@ class InvoiceListView(APIView):
 
 
 class InvoiceDetailView(APIView):
-    permission_classes = [AllowAny]
 
     def _get(self, pk):
         try:
@@ -1486,7 +1483,6 @@ class InvoiceDetailView(APIView):
 
 class InvoiceExportView(APIView):
     """GET /api/invoices/export/  — download filtered invoices as .xlsx"""
-    permission_classes = [AllowAny]
 
     def get(self, request):
         qs = (
@@ -1539,8 +1535,9 @@ class InvoiceExportView(APIView):
             for item in inv.items.all():
                 ws_item.append([
                     inv.invoice_number,
-                    item.item.code,
-                    item.item.name,
+                    # Treatment / free-text lines carry no InventoryItem.
+                    item.item.code if item.item else '',
+                    item.item.name if item.item else item.item_name,
                     float(item.quantity),
                     float(item.price),
                 ])
@@ -1560,7 +1557,6 @@ class InvoiceExportView(APIView):
 
 class InvoiceImportView(APIView):
     """POST /api/invoices/import/  — upload .xlsx, create invoices that don't exist yet"""
-    permission_classes = [AllowAny]
 
     @transaction.atomic
     def post(self, request):

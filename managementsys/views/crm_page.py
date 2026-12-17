@@ -82,7 +82,6 @@ DEFAULT_PAGE_SIZE = 25
 
 
 class PatientCRMListView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         qs = (
@@ -151,7 +150,6 @@ class PatientCRMListView(APIView):
 
 
 class PatientCRMDetailView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request, patient_no):
         try:
@@ -192,7 +190,6 @@ class PatientCRMDetailView(APIView):
 
 
 class PatientTierListCreateView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         tiers = PatientTier.objects.annotate(patient_count=Count('patientcrmprofile')).order_by('sort_order')
@@ -223,7 +220,6 @@ class PatientTierListCreateView(APIView):
 
 
 class PatientTierDetailView(APIView):
-    permission_classes = [AllowAny]
 
     def _get(self, pk):
         try:

@@ -16,8 +16,6 @@ from django.utils import timezone
 
 
 class ClockInView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def post(self, request):
         staff_id = request.data.get('staff_id')
@@ -59,8 +57,6 @@ class ClockInView(APIView):
 
 
 class ClockOutView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def post(self, request):
         staff_id = request.data.get('staff_id')
@@ -86,8 +82,6 @@ class ClockOutView(APIView):
 
 
 class AttendanceListView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def get(self, request):
         qs = AttendanceRecord.objects.select_related('staff').all()
@@ -112,8 +106,6 @@ class AttendanceListView(APIView):
 
 
 class AttendanceSummaryView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def get(self, request):
         staff_id = request.query_params.get('staff_id')
@@ -162,8 +154,6 @@ class AttendanceSummaryView(APIView):
 
 
 class ShiftListCreateView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def get(self, request):
         shifts = WorkShift.objects.all()
@@ -179,8 +169,6 @@ class ShiftListCreateView(APIView):
 
 
 class ShiftDetailView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def _get_shift(self, pk):
         try:
@@ -213,8 +201,6 @@ class ShiftDetailView(APIView):
 
 
 class StaffScheduleView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def get(self, request):
         qs = StaffSchedule.objects.select_related('staff', 'shift').all()

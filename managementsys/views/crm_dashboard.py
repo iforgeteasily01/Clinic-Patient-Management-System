@@ -96,7 +96,6 @@ def _empty_recent_entry(patient):
 
 
 class CRMDashboardView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         today = _today()
@@ -338,7 +337,6 @@ def _recent_patients(recent_start, today, settings_obj):
 
 
 class CRMPatientProfileView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request, patient_no):
         try:
@@ -523,7 +521,6 @@ def _avg_gap(invoices):
 
 
 class MessageTemplateListCreateView(APIView):
-    permission_classes = [AllowAny]
 
     def get(self, request):
         qs = MessageTemplate.objects.all()
@@ -555,7 +552,6 @@ class MessageTemplateListCreateView(APIView):
 
 
 class MessageTemplateDetailView(APIView):
-    permission_classes = [AllowAny]
 
     def _get(self, pk):
         return MessageTemplate.objects.filter(pk=pk).first()
@@ -593,7 +589,6 @@ class MessageTemplateDetailView(APIView):
 
 
 class MessageTemplateRenderView(APIView):
-    permission_classes = [AllowAny]
 
     def post(self, request, pk):
         template = MessageTemplate.objects.filter(pk=pk).first()

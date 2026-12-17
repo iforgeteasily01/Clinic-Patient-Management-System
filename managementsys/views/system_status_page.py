@@ -48,7 +48,6 @@ class SystemHealthView(APIView):
 
 
 class SystemStatusView(APIView):
-    permission_classes = [IsAppAuthenticated]
 
     def get(self, request):
         if request.user.role not in READER_ROLES:

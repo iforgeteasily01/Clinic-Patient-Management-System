@@ -384,10 +384,10 @@ class SalesReportExportView(APIView):
 
     The sales report as a workbook: Ringkasan, Per Hari, Faktur, Per Item.
 
-    Authenticated and branch-scoped like the JSON — unlike GenerateReportView,
-    which is AllowAny because it is opened as a bare link. The page downloads
-    this through ``apiFetch`` as a blob instead, so the token and the
-    ``X-Branch-Id`` header both travel with it.
+    Authenticated and branch-scoped like the JSON. The page downloads this
+    through ``apiFetch`` as a blob, so the token and the ``X-Branch-Id``
+    header both travel with it — every export works that way; none is
+    reachable as a bare link.
     """
     content_negotiation_class = IgnoreFormatQueryNegotiation
 
@@ -1060,7 +1060,6 @@ class GenerateReportView(APIView):
     month-to-date (Jakarta), format = json (on-screen preview). format=xlsx
     returns a downloadable spreadsheet.
     """
-    permission_classes = [AllowAny]  # reached via anchor download (no auth header), mirrors InvoiceExportView
     content_negotiation_class = IgnoreFormatQueryNegotiation
 
     def get(self, request):

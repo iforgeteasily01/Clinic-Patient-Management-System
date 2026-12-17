@@ -54,10 +54,10 @@ def _gl(account, amount, entry_type='debit'):
                                description='test', entry_type=entry_type, amount=amount)
 
 
-def test_requires_manager_or_superuser(auth_api, stock):
-    # auth_user is a cashier: stock value is balance-sheet data.
-    assert auth_api.get(reverse('inventory-snapshots')).status_code == 403
-    assert auth_api.post(reverse('inventory-snapshots'), {}, format='json').status_code == 403
+def test_requires_manager_or_superuser(cashier_api, stock):
+    # A cashier is refused: stock value is balance-sheet data.
+    assert cashier_api.get(reverse('inventory-snapshots')).status_code == 403
+    assert cashier_api.post(reverse('inventory-snapshots'), {}, format='json').status_code == 403
 
 
 def test_values_remaining_stock_at_its_purchase_cost(manager_api, stock):

@@ -21,7 +21,6 @@ def _refuse(request):
 
 
 class VercelSyncView(APIView):
-    permission_classes = [IsAppAuthenticated]
 
     def get(self, request):
         refused = _refuse(request)

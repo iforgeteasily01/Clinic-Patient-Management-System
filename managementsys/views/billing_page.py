@@ -208,8 +208,6 @@ def _safe_decimal(val) -> Decimal:
 
 
 class BillingQueueView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def get(self, request):
         patients = list(
@@ -235,8 +233,6 @@ class BillingQueueView(APIView):
 
 
 class BillingCompleteView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def delete(self, request, pk):
         try:

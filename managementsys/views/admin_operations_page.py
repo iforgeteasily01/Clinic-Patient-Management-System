@@ -367,10 +367,11 @@ class OperationalCostReportView(APIView):
                 'total': Decimal('0'),
             })
             bucket['template_ids'].append(row['template_id'])
-            bucket['total'] += row['total']
+            # row values are already _money() strings; sum them as Decimals.
+            bucket['total'] += Decimal(row['total'])
             for index, amount in enumerate(row['cells']):
                 if amount is not None:
-                    bucket['cells'][index] += amount
+                    bucket['cells'][index] += Decimal(amount)
 
         grand_total = sum(column_totals.values(), Decimal('0'))
         return Response({

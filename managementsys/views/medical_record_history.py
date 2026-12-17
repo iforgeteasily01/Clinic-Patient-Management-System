@@ -111,7 +111,6 @@ class MedRecHistoryListView(APIView):
 
 
 class MedRecHistoryDetailView(APIView):
-    permission_classes = [IsAppAuthenticated]
 
     def get(self, request, medrec_id):
         record = MedRec.objects.select_related(

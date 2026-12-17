@@ -124,8 +124,8 @@ class TestActivityLogApi:
                                 description='failed edit', source=AuditLog.SOURCE_HTTP,
                                 status_code=400, method='PATCH', path='/api/invoices/9/')
 
-    def test_a_cashier_is_refused(self, auth_api):
-        assert auth_api.get(self.URL).status_code == 403
+    def test_a_cashier_is_refused(self, cashier_api):
+        assert cashier_api.get(self.URL).status_code == 403
 
     def test_anonymous_is_refused(self, api):
         assert api.get(self.URL).status_code in (401, 403)
@@ -178,8 +178,8 @@ class TestSystemEndpoints:
         body = api.get('/api/system/health/').json()
         assert set(body) == {'status', 'database', 'server_time', 'uptime_seconds'}
 
-    def test_status_refuses_a_cashier(self, auth_api):
-        assert auth_api.get('/api/system/status/').status_code == 403
+    def test_status_refuses_a_cashier(self, cashier_api):
+        assert cashier_api.get('/api/system/status/').status_code == 403
 
     def test_status_allows_a_manager(self, manager_api):
         assert manager_api.get('/api/system/status/').status_code == 200

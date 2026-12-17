@@ -138,8 +138,6 @@ def _doctor_performance(date_from, date_to):
 
 
 class StaffPerformanceView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def get(self, request):
         date_from, date_to, err = _parse_date_range(request)
@@ -160,8 +158,6 @@ class StaffPerformanceView(APIView):
 
 
 class StaffPerformanceDailyView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def get(self, request):
         date_from, date_to, err = _parse_date_range(request)

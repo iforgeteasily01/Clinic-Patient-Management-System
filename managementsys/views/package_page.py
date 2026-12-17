@@ -8,8 +8,6 @@ from ..models import PatientPackage
 
 
 class PatientPackagesView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
 
     def get(self, request, patient_no):
         qs = (
