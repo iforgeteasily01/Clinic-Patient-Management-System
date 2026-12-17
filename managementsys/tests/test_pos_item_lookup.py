@@ -88,6 +88,19 @@ def test_search_puts_exact_code_first_and_hides_inactive(auth_api, stock):
     assert "KIL MX" not in codes
 
 
+def test_code_lookup_puts_the_exact_case_first(auth_api, stock):
+    """BOTOX (Rp 1.500.000) and Botox (Rp 750.000) are different items. The till
+    takes the first row whose code matches ignoring case, so the row whose code
+    matches exactly must come first — even when the other sorts first by name.
+    Before this, billing BOTOX moved Botox's Rp 750.000 onto the till."""
+    InventoryItemFactory(code="BOTOX", name="Z BOTOX", is_service=True, selling_price=Decimal("1500000"))
+    InventoryItemFactory(code="Botox", name="A Botox", is_service=True, selling_price=Decimal("750000"))
+    for code, price in (("BOTOX", "1500000.00"), ("Botox", "750000.00")):
+        rows = auth_api.get(URL, {"code": code, "warehouse_id": stock["warehouse"].id}).data["items"]
+        assert {r["code"] for r in rows} == {"BOTOX", "Botox"}
+        assert rows[0]["code"] == code and rows[0]["selling_price"] == price
+
+
 def test_unknown_or_inactive_warehouse_is_refused(auth_api, stock):
     assert auth_api.get(URL, {"code": "X", "warehouse_id": 999999}).status_code == 400
     closed = WarehouseFactory(is_active=False)

@@ -70,8 +70,12 @@ class PosItemLookupView(APIView):
             qs = (qs.filter(code__iexact=code) if code
                   else qs.filter(Q(code__icontains=search) | Q(name__icontains=search)))
             # An exact code first, so a scan of "KIL M" is not buried under "KIL M2".
-            qs = qs.annotate(_exact=Case(When(code__iexact=needle, then=Value(0)),
-                                         default=Value(1), output_field=IntegerField())
+            # Case-sensitive exact before case-insensitive: codes differ by case
+            # alone (BOTOX Rp 1.500.000, Botox Rp 750.000), and tills take the
+            # first row whose code matches ignoring case.
+            qs = qs.annotate(_exact=Case(When(code=needle, then=Value(0)),
+                                         When(code__iexact=needle, then=Value(1)),
+                                         default=Value(2), output_field=IntegerField())
                              ).order_by('_exact', 'name')[:MAX_SEARCH_RESULTS]
         else:
             qs = qs.order_by('name')
