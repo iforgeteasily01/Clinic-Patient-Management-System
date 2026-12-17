@@ -370,10 +370,19 @@ def item_movements(item, *, warehouse_id: int | None = None) -> list[Movement]:
             note=note, actor=_name(log.created_by),
         ))
 
-    # ── Stock opname shortages ───────────────────────────────────────────────
+    # ── Stock opname shortages (before 0123) ─────────────────────────────────
+    # Only sessions completed before 0123 deducted a ticked ``is_loss`` row at
+    # completion. From 0123 every difference is a StockReconciliation (listed
+    # above as opname_adj) and the tick moves nothing, so a (session, item)
+    # with a case is skipped — otherwise one count shows two deductions.
+    has_case = set(
+        StockReconciliation.objects.filter(item=item)
+        .values_list('session_id', flat=True)
+    )
     op_items = (
         StockOpnameItem.objects
         .filter(item=item, is_loss=True, session__status='completed')
+        .exclude(session_id__in=has_case)
         .select_related('session', 'warehouse')
     )
     for oi in op_items:

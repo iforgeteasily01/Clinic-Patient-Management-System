@@ -51,7 +51,8 @@ from django.db import transaction
 from django.db.models import Exists, Min, Max, OuterRef, Sum
 
 from managementsys.accounting_checks import IMPORTED_INVOICE_PREFIX
-from managementsys.models import EXCLUDED, AuditLog, Invoice, LedgerEntry
+from managementsys.models import AuditLog, Invoice, LedgerEntry
+from managementsys.services.legacy_backlog import exclude_ipos, exclude_ipos_targets
 
 PREFIX = f'{IMPORTED_INVOICE_PREFIX}-'
 
@@ -87,8 +88,7 @@ class Command(BaseCommand):
         self._list(w, 'Skipped - unposted but carrying ledger rows (inconsistent, check by hand)',
                    inconsistent, opts['limit'])
 
-        targets = (imported.filter(posting_status='unposted')
-                   .annotate(_l=has_ledger).filter(_l=False))
+        targets = exclude_ipos_targets()
         agg = targets.aggregate(n_first=Min('datetime'), n_last=Max('datetime'),
                                 total=Sum('grand_total'))
         count = targets.count()
@@ -108,9 +108,7 @@ class Command(BaseCommand):
             ids = list(targets.values_list('id', flat=True))
             # Re-states the status in the WHERE so a row posted since the
             # SELECT above is not flipped (see module docstring).
-            updated = (Invoice.objects
-                       .filter(id__in=ids, posting_status='unposted')
-                       .update(posting_status=EXCLUDED))
+            updated = exclude_ipos(ids)
             AuditLog.objects.create(
                 action='UPDATE',
                 entity_type='Invoice',

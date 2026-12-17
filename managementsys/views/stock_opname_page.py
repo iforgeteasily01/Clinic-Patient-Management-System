@@ -233,13 +233,14 @@ class StockOpnameSessionDetailView(APIView):
 
 
 class StockOpnameCompleteView(APIView):
-    """Close a count. Moves no stock.
+    """Close a count and make the stock equal to it.
 
-    Every row whose physical count differs from its book quantity becomes an
-    open ``StockReconciliation``; the decision about each — COGS or correction
-    journal — is made on the reconciliation page, and only that decision moves
-    stock and value. (Before migration 0123 rows ticked ``is_loss`` were
-    FIFO-deducted here and the cost was thrown away.)
+    Every row whose physical count differs from its book quantity becomes a
+    ``StockReconciliation`` and its stock moves now (``create_cases``): stock
+    never waits. The value is booked by the next journal run, to 5000900
+    Koreksi unless someone switches it to HPP on ``/inventory/reconciliation``
+    first. (0123 → 0134 the stock waited for that decision; before 0123 ticked
+    ``is_loss`` rows were deducted here and the cost thrown away.)
     """
 
     def post(self, request, pk):
@@ -265,7 +266,7 @@ class StockOpnameCompleteView(APIView):
             session.status = 'completed'
             session.completed_at = timezone.now()
             session.save()
-            cases = create_cases(session)
+            cases = create_cases(session, _actor(request))
 
         shortages = sum(1 for c in cases if c.difference < 0)
         AuditLog.objects.create(
@@ -276,12 +277,14 @@ class StockOpnameCompleteView(APIView):
             description=(
                 f'Stok opname #{session.id} oleh {session.conducted_by} '
                 f'pada {session.date} diselesaikan. {len(cases)} selisih '
-                f'({shortages} kurang, {len(cases) - shortages} lebih) '
-                'dikirim ke rekonsiliasi stok.'
+                f'({shortages} kurang, {len(cases) - shortages} lebih), stok '
+                f'langsung disesuaikan senilai Rp {sum(c.value for c in cases):,.0f}; '
+                'dijurnal ke Koreksi 5000900 kecuali diubah ke HPP.'
             ),
         )
         body = _serialize_session_detail(_detail_qs(pk))
         body['reconciliation_cases'] = len(cases)
+        body['adjusted_value'] = str(sum((c.value for c in cases), Decimal('0')))
         return Response(body)
 
 

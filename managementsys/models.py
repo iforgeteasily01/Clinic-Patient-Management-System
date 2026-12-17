@@ -1846,12 +1846,12 @@ class StockOpnameItem(models.Model):
 
 
 class StockReconciliation(models.Model):
-    """One stock-opname difference, and what the clinic decided to do about it.
+    """One stock-opname difference: the stock it moved and the account it goes to.
 
-    Completing an opname no longer touches stock. Every counted row whose
-    physical quantity differs from the book quantity becomes one of these,
-    ``open``, and waits on ``/inventory/reconciliation`` for a decision. Only
-    the decision moves stock and value:
+    **Completing an opname moves the stock at once** (user decision 2026-12-17:
+    stock never waits — not for the journal, not for a manager). Every counted
+    row whose physical quantity differs from the book quantity becomes one of
+    these, already ``resolved``:
 
     * **shortage** (``difference < 0``): FIFO-deducts the missing units; the
       cost drawn is ``value``.
@@ -1859,18 +1859,27 @@ class StockReconciliation(models.Model):
       valued at the item's latest purchase unit cost (``value``; zero when the
       item was never purchased).
 
-    The treatment picks the other side of the journal, against Inventory
-    1300000 — ``TREATMENT_ACCOUNTS``. *cogs* lands in 5100000 and so moves the
-    cost of sales; *correction* lands in the fixed correction account 5000900.
+    Only the *account* waits. The treatment picks the other side of the journal,
+    against Inventory 1300000 — ``TREATMENT_ACCOUNTS``. It starts as
+    *correction* (5000900 Koreksi/Obat Rusak/ED, where loss and damage go) and
+    can be switched to *cogs* (5100000) on ``/inventory/reconciliation`` until
+    the journal run posts it. Switching never moves stock.
 
     A resolved case is a journal document like ``StockOutLog``: swept by the
     preview → review → commit run on ``adjustment_date`` (source type
     ``opname``). A zero-value case has nothing to post and is born 'posted'.
+
+    ``open`` only exists on cases filed before this rule (migration 0123 →
+    0134); ``services/stock_reconciliation.resolve`` still applies one.
+    ``superseded`` is an open case a later full count replaced: it moved nothing
+    and never will.
     """
 
     STATUS_OPEN = 'open'
     STATUS_RESOLVED = 'resolved'
-    STATUS_CHOICES = [(STATUS_OPEN, 'Belum diputuskan'), (STATUS_RESOLVED, 'Selesai')]
+    STATUS_SUPERSEDED = 'superseded'
+    STATUS_CHOICES = [(STATUS_OPEN, 'Belum diputuskan'), (STATUS_RESOLVED, 'Selesai'),
+                      (STATUS_SUPERSEDED, 'Digantikan opname baru')]
 
     TREATMENT_COGS = 'cogs'
     TREATMENT_CORRECTION = 'correction'
@@ -1883,6 +1892,8 @@ class StockReconciliation(models.Model):
         TREATMENT_COGS: 5100000,        # Cost of Products Sold
         TREATMENT_CORRECTION: 5000900,  # Koreksi/Obat Rusak/ED
     }
+    # What a difference is booked as until someone says otherwise.
+    DEFAULT_TREATMENT = TREATMENT_CORRECTION
 
     session = models.ForeignKey(StockOpnameSession, on_delete=models.CASCADE, related_name='reconciliations')
     opname_item = models.OneToOneField(StockOpnameItem, on_delete=models.CASCADE, related_name='reconciliation')

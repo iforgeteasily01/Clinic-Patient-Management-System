@@ -1,13 +1,15 @@
-"""Rekonsiliasi stok — the worklist of stock-opname differences.
+"""Selisih opname — where each stock-opname difference will be journalled.
 
-Completing an opname moves nothing; it files each difference here. A manager
-decides, per case or for several at once, where the value goes:
+Completing an opname already moved the stock (``stock_reconciliation
+.create_cases``) and booked each difference to Koreksi 5000900. Until the
+journal run posts it, a manager can switch it, per case or several at once:
 
 * ``cogs``        → HPP 5100000 (a shortage raises cost of sales, a surplus lowers it)
 * ``correction``  → Koreksi 5000900
 
-Resolving moves the stock (``services/stock_reconciliation.resolve``); the next
-journal run posts the value. superuser/manager only — it writes to the GL.
+Switching never moves stock (``set_treatment``). An ``open`` case filed before
+migration 0134 is applied by the same call (``resolve``), which does move it.
+superuser/manager only — it decides a GL account.
 """
 from decimal import Decimal
 
@@ -17,7 +19,7 @@ from rest_framework.views import APIView
 
 from ..models import AppUser, AuditLog, ChartOfAccounts, StockReconciliation
 from ..services.stock_reconciliation import (
-    ReconciliationError, latest_purchase_unit_cost, resolve,
+    ReconciliationError, can_change_treatment, latest_purchase_unit_cost, set_treatment,
 )
 
 MANAGER_ROLES = ('superuser', 'manager')
@@ -69,6 +71,7 @@ def _serialize(case, *, with_estimate=False):
         'unit_cost': str(case.unit_cost),
         'adjustment_date': str(case.adjustment_date) if case.adjustment_date else None,
         'posting_status': case.posting_status,
+        'can_change': case.status == 'open' or can_change_treatment(case),
         'resolution_notes': case.resolution_notes,
         'resolved_by': case.resolved_by.display_name if case.resolved_by else None,
         'resolved_at': case.resolved_at.isoformat() if case.resolved_at else None,
@@ -92,7 +95,8 @@ def _treatment_catalog():
 
 
 class StockReconciliationListView(APIView):
-    """``status`` open (default) | resolved | all; ``warehouse_id``, ``session_id``, ``q``."""
+    """``status`` pending (default: not journalled yet, legacy open included) |
+    open | resolved | superseded | all; ``warehouse_id``, ``session_id``, ``q``."""
 
     def get(self, request):
         if (denied := _forbidden(request)):
@@ -100,8 +104,10 @@ class StockReconciliationListView(APIView):
         p = request.query_params
         qs = (StockReconciliation.objects
               .select_related('item', 'warehouse', 'session', 'opname_item', 'resolved_by'))
-        status_ = p.get('status', 'open')
-        if status_ in ('open', 'resolved'):
+        status_ = p.get('status', 'pending')
+        if status_ == 'pending':
+            qs = qs.filter(Q(status='open') | Q(status='resolved', posting_status='unposted'))
+        elif status_ in ('open', 'resolved', 'superseded'):
             qs = qs.filter(status=status_)
         if p.get('warehouse_id'):
             qs = qs.filter(warehouse_id=p['warehouse_id'])
@@ -109,25 +115,28 @@ class StockReconciliationListView(APIView):
             qs = qs.filter(session_id=p['session_id'])
         if (q := (p.get('q') or '').strip()):
             qs = qs.filter(Q(item__code__icontains=q) | Q(item__name__icontains=q))
-        if status_ == 'open':
+        if status_ in ('open', 'pending'):
             qs = qs.order_by('session__date', 'item__code', 'id')
         cases = list(qs[:1000])
         open_count = StockReconciliation.objects.filter(
             status=StockReconciliation.STATUS_OPEN).count()
+        pending_count = StockReconciliation.objects.filter(
+            Q(status='open') | Q(status='resolved', posting_status='unposted')).count()
         return Response({
             'results': [_serialize(c, with_estimate=c.status == 'open') for c in cases],
             'open_count': open_count,
+            'pending_count': pending_count,
             'truncated': len(cases) == 1000,
             'treatments': _treatment_catalog(),
         })
 
 
 class StockReconciliationResolveView(APIView):
-    """Body ``{ids: [..], treatment: 'cogs'|'correction', notes?}``.
+    """Body ``{ids: [..], treatment: 'cogs'|'correction', notes?}`` — set the account.
 
-    Each case is resolved in its own transaction, so one that can no longer be
-    applied (its stock was used since the count) is reported and the rest go
-    through. 200 when at least one was resolved, 400 when none were.
+    Each case is handled in its own transaction, so one already journalled (or a
+    legacy open case whose stock was used since the count) is reported and the
+    rest go through. 200 when at least one changed, 400 when none did.
     """
 
     def post(self, request):
@@ -151,7 +160,7 @@ class StockReconciliationResolveView(APIView):
                 errors.append({'id': raw, 'error': 'Tidak ditemukan.'})
                 continue
             try:
-                done = resolve(case, treatment, actor, notes=notes)
+                done = set_treatment(case, treatment, actor, notes=notes)
             except ReconciliationError as exc:
                 errors.append({'id': case.pk, 'error': str(exc)})
                 continue
@@ -160,8 +169,8 @@ class StockReconciliationResolveView(APIView):
                 performed_by=actor, action='UPDATE',
                 entity_type='StockReconciliation', entity_id=str(done.pk),
                 description=(
-                    f'Rekonsiliasi opname #{done.pk} [{done.item.code}] {done.item.name}: '
-                    f'selisih {done.difference.normalize():f} {done.item.unit_small} → '
+                    f'Selisih opname #{done.pk} [{done.item.code}] {done.item.name}: '
+                    f'selisih {done.difference.normalize():f} {done.item.unit_small} dijurnal ke '
                     f'{done.get_treatment_display()} (akun {done.account_number}), '
                     f'nilai Rp {done.value:,.0f}.'
                 ),

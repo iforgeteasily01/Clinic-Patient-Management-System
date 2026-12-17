@@ -410,15 +410,15 @@ class Sim:
                             {'items': [row]}, format='json')
         if not self._ok(res, 'opname'):
             return
-        # Completion moves nothing; the difference waits for a decision.
+        # Completion moves the stock at once; the account can change after.
         case = StockReconciliation.objects.get(session_id=sid)
+        self.expected[it.id][('stock_reconciliation', case.id)] = dict(
+            kind='opname_adj', doc=('stock_reconciliation', case.id),
+            qty=-Decimal(shortage), status='applied', wh=wh.id, patient=None)
         treatment = self.rng.choice(['cogs', 'correction'])
         res = self.api.post(reverse('stock-reconciliation-resolve'),
                             {'ids': [case.id], 'treatment': treatment}, format='json')
-        if self._ok(res, 'opname_resolve'):
-            self.expected[it.id][('stock_reconciliation', case.id)] = dict(
-                kind='opname_adj', doc=('stock_reconciliation', case.id),
-                qty=-Decimal(shortage), status='applied', wh=wh.id, patient=None)
+        self._ok(res, 'opname_treatment')
 
     def opname_surplus(self):
         it, wh = self.rng.choice(self.items), self.rng.choice(self.whs)
@@ -439,12 +439,12 @@ class Sim:
         if not self._ok(res, 'opname_surplus'):
             return
         case = StockReconciliation.objects.get(session_id=sid)
+        self.expected[it.id][('stock_reconciliation', case.id)] = dict(
+            kind='opname_adj', doc=('stock_reconciliation', case.id),
+            qty=Decimal(extra), status='applied', wh=wh.id, patient=None)
         res = self.api.post(reverse('stock-reconciliation-resolve'),
                             {'ids': [case.id], 'treatment': 'cogs'}, format='json')
-        if self._ok(res, 'opname_surplus_resolve'):
-            self.expected[it.id][('stock_reconciliation', case.id)] = dict(
-                kind='opname_adj', doc=('stock_reconciliation', case.id),
-                qty=Decimal(extra), status='applied', wh=wh.id, patient=None)
+        self._ok(res, 'opname_surplus_treatment')
 
     OPS = [(stock_in, 6), (purchase, 5), (purchase_edit, 2), (purchase_void, 1),
            (sale, 14), (journal, 5), (invoice_edit, 3), (invoice_void, 2),

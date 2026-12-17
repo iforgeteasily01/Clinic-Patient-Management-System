@@ -638,6 +638,10 @@ Tests: `tests/test_problem_transactions.py`.
 ### Till item lookup (`GET /api/pos/items/`)
 `views/pos_items_page.py`. `?warehouse_id=&code=` (exact, case-insensitive) | `&search=`
 (code/name, ≤50, exact code first) | neither (whole active catalogue). Active items only.
+**Ranking is case-sensitive exact → case-insensitive exact → the rest.** Codes differ by
+case alone (`BOTOX` Rp 1.500.000 / `Botox` Rp 750.000, `MICRO BOTOX` / `Micro Botox`,
+`LHALA PEEL` / `Lhala Peel`), and tills ≤ 1.0.35 take the first row matching ignoring
+case. With the old tie, billing `BOTOX` moved Botox's price onto the till (2026-12-17).
 Each row: catalogue fields + `available_quantity` (null for a service) + `sellable`
 (a service always; a physical item only with a warehouse and free quantity > 0).
 The quantity is `free_quantities()` — the bulk form of `stock_reconciliation.free_quantity`,
@@ -776,6 +780,55 @@ runs monthly, opname daily. `services/sale_stock.py`:
 
 Tests: `tests/test_realtime_sale_stock.py`; legacy behaviour is pinned through
 the `_as_pre_0130` helper in `tests/test_journal_preview.py`.
+
+The backlog body now lives in `services/legacy_backlog.py`
+(`exclude_ipos_targets` / `exclude_ipos` / `apply_pending_backlog`), which the two
+commands and the 0134 baseline share.
+
+### Stock opname differences (`StockReconciliation`, migration 0134)
+`services/stock_reconciliation.py`. `create_cases(session, actor, book=None)` runs on
+completion. It makes one case per differing row and **applies it immediately**
+(`_apply`):
+- **Shortage:** `_fifo_deduct`. A shortfall is noted on the case.
+- **Surplus:** an `InventoryBatch` at `latest_purchase_unit_cost`, dated the case's day.
+- **Status:** `resolved` at once, with `treatment = DEFAULT_TREATMENT` (correction →
+  5000900).
+- **Dates:** `adjustment_date` = the session date, capped at today in Jakarta.
+- **Posting:** `posting_status` is `unposted` when value > 0, else `posted`.
+
+`set_treatment` switches cogs ↔ correction until posted. A posted case is refused, so
+use a correction journal. A legacy `open` case is applied on its first switch.
+`supersede_open_cases` closes open cases when a newer count of the warehouse replaces
+them (`superseded`, never journalled). `is_loss` on `StockOpnameItem` no longer does
+anything. The kartu stok lists a ticked row only for sessions with no case
+(pre-0123).
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/inventory/reconciliation/` | `status=pending` (default: open, or resolved + unposted) \| `open` \| `resolved` \| `superseded` \| `all`; `q`. Returns `pending_count`, `treatments` |
+| POST | `/api/inventory/reconciliation/resolve/` | `{ids, treatment, notes?}`. Sets the account and moves no stock. Per-id `errors` |
+
+**EVA baseline (0134).** `services/opname_baseline.py` and the `manage.py opname_baseline
+[--apply] [--export x.xlsx]` command. Inputs:
+- the rows: `data_fixes/eva_opname_20261211.json`
+- the builder, with every manual mapping: `data_fixes/build_eva_opname_20261211.py`
+
+It runs in one transaction:
+1. Exclude unposted `IPOS-*`, then apply the pending sale backlog.
+2. Plan the count:
+   - book at 10:30 = on hand now − applied movements after `counted_at`
+   - unlisted Utama items → 0
+   - `GR-` items and `protect` rows are skipped
+3. Create and complete a session through `create_cases(book=…)`.
+4. Self-check against the expected stock now.
+5. Write one AuditLog row (`eva_opname_baseline_20261211`).
+
+The migration calls `apply()` inside a savepoint. It catches every error, so a
+failure is logged and does not block `migrate`. It cannot be reversed: restore the
+backup. On the 12-02 prod copy:
+- 220 differences: shortage Rp 40.9M, surplus Rp 13.2M
+- 0 mismatches and 0 pending units after the run
+- about 20 s
 
 ### FIFO Inventory
 `InventoryBatch` tracks stock by batch. Stock-out deducts from oldest batch first (ordered by `input_date`).

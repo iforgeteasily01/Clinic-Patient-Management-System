@@ -35,19 +35,11 @@ not what was planned. ``--apply`` commits it and writes one ``AuditLog`` row.
     python manage.py apply_pending_sale_stock           # dry run
     python manage.py apply_pending_sale_stock --apply
 """
-from collections import Counter
-from decimal import Decimal
-
 from django.core.management.base import BaseCommand
 from django.db import transaction
-from django.db.models import Sum
 
-from managementsys.accounting_checks import IMPORTED_INVOICE_PREFIX
-from managementsys.models import EXCLUDED, AuditLog, Invoice, InvoiceItem, SalesReturn
-from managementsys.services.sale_stock import apply_invoice_stock, apply_return_stock
-
-PREFIX = f'{IMPORTED_INVOICE_PREFIX}-'
-ZERO = Decimal('0')
+from managementsys.models import AuditLog
+from managementsys.services.legacy_backlog import apply_pending_backlog
 
 
 class _DryRun(Exception):
@@ -90,80 +82,7 @@ class Command(BaseCommand):
     # ── the work ─────────────────────────────────────────────────────────────
 
     def _run(self):
-        waiting = (Invoice.objects
-                   .filter(posting_status='unposted', is_voided=False,
-                           stock_moved_at__isnull=True))
-        ipos = waiting.filter(invoice_number__startswith=PREFIX)
-        ipos_count = ipos.count()
-
-        candidates = list(
-            waiting.exclude(invoice_number__startswith=PREFIX)
-            .exclude(posting_status=EXCLUDED)
-            .select_related('warehouse')
-            .order_by('datetime', 'id')
-        )
-
-        no_warehouse = []
-        invoices = []
-        for inv in candidates:
-            physical = inv.items.filter(item__is_service=False, quantity__gt=0).exists()
-            if physical and inv.warehouse_id is None:
-                no_warehouse.append(inv)
-            else:
-                invoices.append(inv)
-
-        returns = list(
-            SalesReturn.objects
-            .filter(posting_status='unposted', is_voided=False, stock_moved_at__isnull=True)
-            .select_related('invoice')
-            .order_by('datetime', 'id')
-        )
-
-        # One chronological pass, sales and returns interleaved, so each draw
-        # sees the batches as they stood at its own time.
-        events = [(inv.datetime, 0, inv.id, 'invoice', inv) for inv in invoices]
-        events += [(r.datetime, 1, r.id, 'return', r) for r in returns]
-        events.sort(key=lambda e: e[:3])
-
-        moved_invoice_ids = []
-        moved_returns = 0
-        waiting_returns = 0
-        for _dt, _order, _pk, kind, obj in events:
-            if kind == 'invoice':
-                if apply_invoice_stock(obj):
-                    moved_invoice_ids.append(obj.id)
-            else:
-                obj.invoice.refresh_from_db()
-                if apply_return_stock(obj):
-                    moved_returns += 1
-                else:
-                    waiting_returns += 1
-
-        lines = InvoiceItem.objects.filter(invoice_id__in=moved_invoice_ids,
-                                           item__is_service=False, quantity__gt=0)
-        agg = lines.aggregate(qty=Sum('quantity'), cost=Sum('cogs'))
-        shortfalls = list(
-            lines.filter(stock_shortfall__gt=0)
-            .select_related('invoice__warehouse', 'item')
-            .order_by('invoice__datetime', 'id')
-        )
-        zero_cost = lines.filter(cogs=0, stock_shortfall=0).count()
-
-        return {
-            'invoices': len(moved_invoice_ids),
-            'lines': lines.count(),
-            'qty': agg['qty'] or ZERO,
-            'cost': agg['cost'] or ZERO,
-            'shortfalls': shortfalls,
-            'zero_cost_lines': zero_cost,
-            'returns': moved_returns,
-            'returns_waiting': waiting_returns,
-            'ipos_unposted': ipos_count,
-            'no_warehouse': no_warehouse,
-            'by_warehouse': Counter(
-                (sf.invoice.warehouse.name if sf.invoice.warehouse_id else '-')
-                for sf in shortfalls),
-        }
+        return apply_pending_backlog()
 
     # ── the report ───────────────────────────────────────────────────────────
 

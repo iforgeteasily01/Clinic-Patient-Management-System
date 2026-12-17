@@ -29,6 +29,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from managementsys.models import AppUser
 from managementsys.services import ipos_reconciliation as rec
+from managementsys.services import opname_baseline
 
 F = lambda v: f'{v / 1_000_000:>10,.1f}'
 
@@ -53,6 +54,15 @@ class Command(BaseCommand):
         w = self.stdout.write
         since = dt.date.fromisoformat(o['since'])
         actor = None
+        if o['apply'] and opname_baseline.already_applied():
+            # Its creates draw stock now and its voids give stock back, for sales
+            # made before 11-12-2026 — sales the physical count already reflects.
+            # After the baseline that would move Utama away from the count.
+            raise CommandError(
+                'The 11-12-2026 stock count is already the baseline (migration 0134). '
+                'Applying this now would move stock for sales the count already '
+                'contains. Run it only on a database restored from before 0134, '
+                'or decide with the user how to handle the stock first.')
         if o['apply']:
             actor = AppUser.objects.filter(display_name__iexact=o['user']).first()
             if actor is None:

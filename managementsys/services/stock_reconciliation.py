@@ -16,10 +16,15 @@ item a warehouse really has to give*:
 
 * **Opname reconciliation.** Completing an opname writes one
   ``StockReconciliation`` per counted row whose physical quantity differs from
-  the book quantity. Nothing moves until someone decides, per case, whether the
-  difference goes to COGS (5100000) or to the correction account (5000900).
-  ``resolve`` then moves the stock and captures the value, and the journal run
-  posts it (``journal_engine.build_stock_reconciliation_legs``).
+  the book quantity, and **moves the stock at once** (``create_cases``) so the
+  batches equal the count. Each case starts booked to the correction account
+  5000900; ``set_treatment`` can switch it to COGS 5100000 until the journal run
+  posts it (``journal_engine.build_stock_reconciliation_legs``). Only the value
+  waits for the journal — never the stock.
+
+  ``open`` cases predate that rule (filed between migrations 0123 and 0134).
+  ``resolve`` still applies one; ``supersede_open_cases`` retires them when a
+  full count replaces them.
 
 "Book quantity" for the opname is the same free figure, with open differences
 from earlier counts folded back in so a discrepancy already on the
@@ -27,6 +32,7 @@ reconciliation page is not raised a second time by the next count.
 """
 from __future__ import annotations
 
+import datetime
 from collections import defaultdict
 from decimal import Decimal
 
@@ -35,6 +41,7 @@ from django.db.models import Sum
 from django.utils import timezone
 
 from ..models import (
+    JAKARTA_TZ,
     InventoryBatch,
     InvoiceItem,
     StockOpnameItem,
@@ -203,29 +210,135 @@ def sale_stock_errors(lines, items_by_id, warehouse_id, *, credit=None,
 
 # ── Opname → cases ────────────────────────────────────────────────────────────
 
-def create_cases(session):
-    """One open case per counted row of ``session`` whose count differs.
+def _as_date(value):
+    if isinstance(value, datetime.date):
+        return value
+    return datetime.date.fromisoformat(str(value)[:10])
+
+
+def create_cases(session, actor=None, *, book=None):
+    """One case per counted row of ``session`` whose count differs — applied.
+
+    The stock moves here, inside the caller's transaction: a shortage is
+    FIFO-deducted, a surplus becomes a batch. The case is born ``resolved``
+    with ``DEFAULT_TREATMENT`` and dated on the count (``session.date``, never
+    later than today), which is also its journal date.
+
+    ``book`` — ``{item_id: Decimal}`` — overrides ``StockOpnameItem.system_qty``,
+    which is an unsigned integer and cannot hold 622.5 grams or a negative
+    book. The baseline import passes it; the page does not.
 
     Idempotent: a row that already has a case is skipped. Returns the new cases.
     """
+    day = min(_as_date(session.date), timezone.now().astimezone(JAKARTA_TZ).date())
     created = []
     rows = (StockOpnameItem.objects
             .filter(session=session)
-            .select_related('warehouse')
-            .exclude(reconciliation__isnull=False))
+            .select_related('warehouse', 'item')
+            .exclude(reconciliation__isnull=False)
+            .order_by('id'))
     for row in rows:
         physical = Decimal(row.shelf1_qty + row.shelf2_qty)
-        system = Decimal(row.system_qty)
+        if book is not None and row.item_id in book:
+            system = Decimal(book[row.item_id])
+        else:
+            system = Decimal(row.system_qty)
         diff = physical - system
         if diff == 0:
             continue
-        created.append(StockReconciliation.objects.create(
+        case = StockReconciliation.objects.create(
             session=session, opname_item=row, item_id=row.item_id,
             warehouse_id=row.warehouse_id, system_qty=system,
             physical_qty=physical, difference=diff,
             branch=row.warehouse.branch,
-        ))
+        )
+        created.append(_apply(case, actor, day))
     return created
+
+
+def _apply(case, actor, day):
+    """Move the stock for a fresh case and book it to the default account."""
+    from ..views.inventory_page import _fifo_deduct  # lazy: views import services
+
+    item, qty = case.item, case.quantity
+    note = ''
+    if case.is_shortage:
+        shortfall, cost = _fifo_deduct(item.id, case.warehouse_id, qty)
+        moved = qty - shortfall
+        case.value = Decimal(cost).quantize(CENT)
+        case.unit_cost = (Decimal(cost) / moved).quantize(Decimal('0.0001')) if moved else ZERO
+        if shortfall > 0:
+            # The book said more than the batches hold (a sale saved before
+            # real-time stock still waiting, or a history gap). Take what is there.
+            note = (f'{_fmt(shortfall)} {item.unit_small} tidak ada di batch; '
+                    f'yang dipotong {_fmt(moved)}.')
+    else:
+        unit = latest_purchase_unit_cost(item.id)
+        value = (unit * qty).quantize(CENT)
+        case.batch = InventoryBatch.objects.create(
+            item=item, warehouse=case.warehouse, input_date=day,
+            quantity_initial=qty, quantity_remaining=qty, value=value,
+            created_by=actor,
+        )
+        case.value, case.unit_cost = value, unit
+
+    case.treatment = StockReconciliation.DEFAULT_TREATMENT
+    case.status = StockReconciliation.STATUS_RESOLVED
+    case.adjustment_date = day
+    case.resolution_notes = note
+    case.resolved_by = actor
+    case.resolved_at = timezone.now()
+    case.posting_status = 'unposted' if case.value > 0 else 'posted'
+    case.save()
+    return case
+
+
+def can_change_treatment(case):
+    """True while the account can still be switched: applied, not journalled."""
+    return (case.status == StockReconciliation.STATUS_RESOLVED
+            and (case.posting_status != 'posted' or case.value <= 0))
+
+
+def set_treatment(case, treatment, actor, *, notes=None):
+    """Pick the account for a case. Never moves stock.
+
+    An ``open`` (pre-0134) case is applied by ``resolve`` instead. A case the
+    journal has posted is refused — fix that with a correction journal.
+    """
+    if treatment not in StockReconciliation.TREATMENT_ACCOUNTS:
+        raise ReconciliationError(f'Perlakuan tidak dikenal: "{treatment}".')
+    if case.status == StockReconciliation.STATUS_OPEN:
+        return resolve(case, treatment, actor, notes=notes or '')
+    with transaction.atomic():
+        case = (StockReconciliation.objects.select_for_update()
+                .select_related('item', 'warehouse').get(pk=case.pk))
+        if case.status == StockReconciliation.STATUS_SUPERSEDED:
+            raise ReconciliationError(
+                f'Kasus #{case.pk} digantikan opname yang lebih baru dan tidak dijurnal.')
+        if not can_change_treatment(case):
+            raise ReconciliationError(
+                f'[{case.item.code}] {case.item.name}: sudah dijurnal. '
+                'Ubah dengan jurnal koreksi, bukan di sini.')
+        case.treatment = treatment
+        if notes:
+            case.resolution_notes = notes.strip()
+        case.save(update_fields=['treatment', 'resolution_notes'])
+    return case
+
+
+def supersede_open_cases(session, *, warehouse_id):
+    """Retire open (pre-0134) cases of ``warehouse_id`` that ``session`` replaces.
+
+    They moved no stock; a full count measured against the batches already
+    contains whatever they recorded. Returns the ids.
+    """
+    qs = StockReconciliation.objects.filter(status=StockReconciliation.STATUS_OPEN,
+                                            warehouse_id=warehouse_id)
+    ids = list(qs.values_list('id', flat=True))
+    qs.update(status=StockReconciliation.STATUS_SUPERSEDED, posting_status='posted',
+              resolved_at=timezone.now(),
+              resolution_notes=f'Digantikan opname #{session.pk} ({session.date}).')
+    return ids
 
 
 # ── Resolution ────────────────────────────────────────────────────────────────
